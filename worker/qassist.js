@@ -1,0 +1,505 @@
+const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+const MAX_CONTEXT_CHARS = 3500;
+const MAX_HISTORY_MESSAGES = 6;
+const MAX_HISTORY_TEXT_CHARS = 600;
+const MAX_NOTE_EXCERPT_CHARS = 400;
+
+const STOPWORDS = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "could",
+  "do", "does", "for", "from", "get", "give", "have", "help", "how", "i",
+  "in", "into", "is", "it", "its", "me", "my", "of", "on", "or", "our",
+  "please", "should", "show", "tell", "that", "the", "their", "them", "this",
+  "to", "us", "was", "we", "what", "when", "where", "which", "who", "why",
+  "will", "with", "would", "you", "your",
+]);
+
+function truncateText(value, maxChars) {
+  const text = String(value || "").trim().replace(/\s+/g, " ");
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, Math.max(0, maxChars - 3)).trim()}...`;
+}
+
+function tokenizeQuery(question) {
+  return Array.from(
+    new Set(
+      String(question || "")
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((token) => token.length >= 2 && !STOPWORDS.has(token)),
+    ),
+  );
+}
+
+function scoreFieldMatch(text, tokens, weight = 2) {
+  if (!text || tokens.length === 0) return 0;
+  const normalized = String(text).toLowerCase();
+  let score = 0;
+  for (const token of tokens) {
+    if (normalized.includes(token)) {
+      score += weight;
+    }
+  }
+  return score;
+}
+
+function detectWorkspaceIntents(question) {
+  const lower = String(question || "").toLowerCase();
+  const projects = /\bprojects?\b/.test(lower);
+  const tasks = /\b(tasks?|todos?|to-dos?|pending|incomplete|remaining|completed|done)\b/.test(lower);
+  const notes = /\bnotes?\b/.test(lower);
+  const areas = /\bareas?|responsibilit(y|ies)\b/.test(lower);
+  const resources = /\b(resources?|links?|bookmarks?|docs?|documentation|references?|articles?)\b/.test(lower);
+
+  return {
+    summary:
+      !projects && !tasks && !notes && !areas && !resources &&
+      /\b(?:my|our)\s+(?:workspace|work|overall progress|overall status)\b|\bworkspace overview\b/.test(lower),
+    projects,
+    tasks,
+    pendingOnly: /\b(pending|incomplete|remaining|open|unfinished|todo|to-do)\b/.test(lower),
+    notes,
+    areas,
+    resources,
+  };
+}
+
+function statement(db, sql, params = []) {
+  const prepared = db.prepare(sql);
+  return params.length ? prepared.bind(...params) : prepared;
+}
+
+async function allRows(db, sql, ...params) {
+  const result = await statement(db, sql, params).all();
+  return result.results || [];
+}
+
+/**
+ * Selects only workspace items relevant to the authenticated user's question.
+ * Always filters strictly by user_id and avoids sending unrelated data.
+ */
+export async function selectWorkspaceContext(db, userId, question) {
+  const tokens = tokenizeQuery(question);
+  const intents = detectWorkspaceIntents(question);
+
+  const [projects, tasks, notes, areas, resources] = await Promise.all([
+    allRows(
+      db,
+      "SELECT id, name, category, priority, status FROM projects WHERE user_id = ? ORDER BY id DESC",
+      userId,
+    ),
+    allRows(
+      db,
+      `
+        SELECT tasks.id, tasks.title, projects.name AS project, tasks.completed
+        FROM tasks
+        JOIN projects ON projects.id = tasks.project_id
+        WHERE tasks.user_id = ? AND projects.user_id = ?
+        ORDER BY tasks.completed ASC, tasks.id DESC
+      `,
+      userId,
+      userId,
+    ),
+    allRows(
+      db,
+      "SELECT id, title, category, date, content FROM notes WHERE user_id = ? ORDER BY id DESC",
+      userId,
+    ),
+    allRows(
+      db,
+      "SELECT id, name, description, category FROM areas WHERE user_id = ? ORDER BY id DESC",
+      userId,
+    ),
+    allRows(
+      db,
+      "SELECT id, title, url, category FROM resources WHERE user_id = ? ORDER BY id DESC",
+      userId,
+    ),
+  ]);
+
+  const projectScores = projects
+    .map((project) => {
+      const score =
+        scoreFieldMatch(project.name, tokens, 5) +
+        scoreFieldMatch(project.category, tokens, 2) +
+        scoreFieldMatch(project.status, tokens, 1) +
+        scoreFieldMatch(project.priority, tokens, 1);
+      return { item: project, score };
+    });
+  const hasNamedProjectMatch = projectScores.some(
+    (entry) => scoreFieldMatch(entry.item.name, tokens, 1) > 0,
+  );
+  const includeAllProjects =
+    intents.summary ||
+    (intents.projects && !projectScores.some((entry) => entry.score > 0));
+  const scoredProjects = projectScores
+    .map((entry) => ({
+      ...entry,
+      score: entry.score + (
+        includeAllProjects ? (entry.item.priority === "High" ? 3 : 2) : 0
+      ),
+    }))
+    .filter((entry) =>
+      !hasNamedProjectMatch || scoreFieldMatch(entry.item.name, tokens, 1) > 0,
+    )
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5)
+    .map((entry) => entry.item);
+
+  const matchedProjectNames = new Set(scoredProjects.map((p) => p.name));
+
+  const taskScores = tasks
+    .map((task) => {
+      const completed = Boolean(task.completed);
+      const score =
+        scoreFieldMatch(task.title, tokens, 5) +
+        scoreFieldMatch(task.project, tokens, 3);
+      return { item: { ...task, completed }, score };
+    });
+  const hasMatchedTasks = taskScores.some((entry) => entry.score > 0);
+  const includeAllTasks =
+    intents.summary ||
+    (intents.tasks && !hasMatchedTasks && matchedProjectNames.size === 0);
+  const scoredTasks = taskScores
+    .map((entry) => {
+      const relatedToMatchedProject = matchedProjectNames.has(entry.item.project);
+      const relevant = entry.score > 0 || relatedToMatchedProject;
+      if (intents.tasks && intents.pendingOnly && entry.item.completed && relevant) {
+        return { ...entry, score: 0 };
+      }
+
+      let score = entry.score;
+      if (relatedToMatchedProject && !entry.item.completed) score += 3;
+      if (includeAllTasks) {
+        score += intents.pendingOnly
+          ? (entry.item.completed ? 0 : 4)
+          : (entry.item.completed ? 1 : 3);
+      } else if (intents.tasks && relevant) {
+        score += intents.pendingOnly
+          ? (entry.item.completed ? 0 : 4)
+          : (entry.item.completed ? 1 : 3);
+      }
+      return { ...entry, score };
+    })
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 8)
+    .map((entry) => entry.item);
+
+  const noteScores = notes
+    .map((note) => {
+      const score =
+        scoreFieldMatch(note.title, tokens, 5) +
+        scoreFieldMatch(note.category, tokens, 2) +
+        scoreFieldMatch(note.content, tokens, 3);
+      return { item: note, score };
+    });
+  const hasSpecificNoteMatch = noteScores.some(
+    (entry) =>
+      scoreFieldMatch(entry.item.title, tokens, 1) +
+        scoreFieldMatch(entry.item.content, tokens, 1) >
+      0,
+  );
+  const includeAllNotes =
+    intents.summary ||
+    (intents.notes && !noteScores.some((entry) => entry.score > 0));
+  const scoredNotes = noteScores
+    .map((entry) => ({ ...entry, score: entry.score + (includeAllNotes ? 2 : 0) }))
+    .filter((entry) =>
+      !hasSpecificNoteMatch ||
+      scoreFieldMatch(entry.item.title, tokens, 1) +
+        scoreFieldMatch(entry.item.content, tokens, 1) >
+        0,
+    )
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 4)
+    .map((entry) => ({
+      title: entry.item.title,
+      category: entry.item.category,
+      date: entry.item.date,
+      excerpt: truncateText(entry.item.content, MAX_NOTE_EXCERPT_CHARS),
+    }));
+
+  const areaScores = areas
+    .map((area) => {
+      const score =
+        scoreFieldMatch(area.name, tokens, 5) +
+        scoreFieldMatch(area.description, tokens, 3) +
+        scoreFieldMatch(area.category, tokens, 2);
+      return { item: area, score };
+    });
+  const hasSpecificAreaMatch = areaScores.some(
+    (entry) =>
+      scoreFieldMatch(entry.item.name, tokens, 1) +
+        scoreFieldMatch(entry.item.description, tokens, 1) >
+      0,
+  );
+  const includeAllAreas =
+    intents.summary ||
+    (intents.areas && !areaScores.some((entry) => entry.score > 0));
+  const scoredAreas = areaScores
+    .map((entry) => ({ ...entry, score: entry.score + (includeAllAreas ? 2 : 0) }))
+    .filter((entry) =>
+      !hasSpecificAreaMatch ||
+      scoreFieldMatch(entry.item.name, tokens, 1) +
+        scoreFieldMatch(entry.item.description, tokens, 1) >
+        0,
+    )
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 4)
+    .map((entry) => entry.item);
+
+  const resourceScores = resources
+    .map((resource) => {
+      const score =
+        scoreFieldMatch(resource.title, tokens, 5) +
+        scoreFieldMatch(resource.category, tokens, 3) +
+        scoreFieldMatch(resource.url, tokens, 2);
+      return { item: resource, score };
+    });
+  const hasSpecificResourceMatch = resourceScores.some(
+    (entry) =>
+      scoreFieldMatch(entry.item.title, tokens, 1) +
+        scoreFieldMatch(entry.item.url, tokens, 1) >
+      0,
+  );
+  const includeAllResources =
+    intents.summary ||
+    (intents.resources && !resourceScores.some((entry) => entry.score > 0));
+  const scoredResources = resourceScores
+    .map((entry) => ({ ...entry, score: entry.score + (includeAllResources ? 2 : 0) }))
+    .filter((entry) =>
+      !hasSpecificResourceMatch ||
+      scoreFieldMatch(entry.item.title, tokens, 1) +
+        scoreFieldMatch(entry.item.url, tokens, 1) >
+        0,
+    )
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5)
+    .map((entry) => entry.item);
+
+  const hasContext =
+    scoredProjects.length +
+      scoredTasks.length +
+      scoredNotes.length +
+      scoredAreas.length +
+      scoredResources.length >
+    0;
+
+  return {
+    hasContext,
+    totals: {
+      projects: projects.length,
+      tasks: tasks.length,
+      pendingTasks: tasks.filter((task) => !task.completed).length,
+      notes: notes.length,
+      areas: areas.length,
+      resources: resources.length,
+    },
+    projects: scoredProjects,
+    tasks: scoredTasks,
+    notes: scoredNotes,
+    areas: scoredAreas,
+    resources: scoredResources,
+  };
+}
+
+function sanitizeResourceUrl(value) {
+  const url = new URL(value);
+  url.username = "";
+  url.password = "";
+  url.search = "";
+  url.hash = "";
+  return url.toString();
+}
+
+export function formatWorkspaceContext(context) {
+  if (!context || !context.hasContext) return "";
+
+  const lines = [
+    `Workspace totals: ${context.totals.projects} projects, ${context.totals.pendingTasks} pending of ${context.totals.tasks} tasks, ${context.totals.notes} notes, ${context.totals.areas} areas, ${context.totals.resources} resources.`,
+  ];
+
+  if (context.projects.length > 0) {
+    lines.push("Relevant Projects:");
+    for (const p of context.projects) {
+      lines.push(`- ${p.name} (${p.category}, ${p.priority} priority, status: ${p.status})`);
+    }
+  }
+
+  if (context.tasks.length > 0) {
+    lines.push("Relevant Tasks:");
+    for (const t of context.tasks) {
+      lines.push(`- [${t.completed ? "Done" : "Pending"}] ${t.title} (project: ${t.project})`);
+    }
+  }
+
+  if (context.notes.length > 0) {
+    lines.push("Relevant Notes:");
+    for (const n of context.notes) {
+      const detail = n.excerpt ? `: ${n.excerpt}` : "";
+      lines.push(`- ${n.title} (${n.category}, ${n.date})${detail}`);
+    }
+  }
+
+  if (context.areas.length > 0) {
+    lines.push("Relevant Areas:");
+    for (const a of context.areas) {
+      const desc = a.description ? `: ${truncateText(a.description, 160)}` : "";
+      lines.push(`- ${a.name} (${a.category})${desc}`);
+    }
+  }
+
+  if (context.resources.length > 0) {
+    lines.push("Relevant Resources:");
+    for (const r of context.resources) {
+      lines.push(`- ${r.title} (${r.category}) — ${sanitizeResourceUrl(r.url)}`);
+    }
+  }
+
+  const formatted = lines.join("\n");
+  if (formatted.length <= MAX_CONTEXT_CHARS) return formatted;
+  return `${formatted.slice(0, MAX_CONTEXT_CHARS - 3).trimEnd()}...`;
+}
+
+export function buildGeminiPrompt({ question, history = [], workspaceContext = null }) {
+  const sections = [
+    `You are QAssist, a focused, workspace-aware AI assistant inside ResearchFlow.
+
+Response style rules:
+- Be concise, accurate, and easy to understand in simple English.
+- Avoid long, repetitive essays or unnecessary filler sections.
+- Use numbered steps when explaining processes or next actions.
+- Include short, well-formatted Markdown code examples when helpful.
+- Only cite workspace items explicitly provided below. If requested workspace data is missing or you do not know something, say so honestly.`,
+  ];
+
+  const formattedContext = formatWorkspaceContext(workspaceContext);
+  if (formattedContext) {
+    sections.push(`Relevant User Workspace Context:\n${formattedContext}`);
+  }
+
+  const recentHistory = history.slice(-MAX_HISTORY_MESSAGES);
+  if (recentHistory.length > 0) {
+    const historyLines = recentHistory.map((item) => {
+      const speaker = item.type === "assistant" || item.role === "assistant" ? "QAssist" : "User";
+      return `${speaker}: ${truncateText(item.text, MAX_HISTORY_TEXT_CHARS)}`;
+    });
+    sections.push(`Recent Conversation History:\n${historyLines.join("\n")}`);
+  }
+
+  sections.push(`Current User Question:\n${question}`);
+
+  return sections.join("\n\n");
+}
+
+export function deriveConversationTitle(message) {
+  const clean = String(message || "").trim().replace(/\s+/g, " ");
+  if (!clean) return "New Chat";
+  if (clean.length <= 48) return clean;
+  return `${clean.slice(0, 45).trim()}...`;
+}
+
+export function resolveGeminiModel(env = {}) {
+  const raw = typeof env?.GEMINI_MODEL === "string" ? env.GEMINI_MODEL.trim() : "";
+  if (!raw) return DEFAULT_GEMINI_MODEL;
+  if (!/^[A-Za-z0-9._-]+$/.test(raw)) {
+    return DEFAULT_GEMINI_MODEL;
+  }
+  return raw;
+}
+
+export function createGeminiError(status, message) {
+  const error = new Error(message);
+  error.status = status;
+  error.isQAssistError = true;
+  return error;
+}
+
+export function createGeminiResponder(envOrKey, fetchImpl = fetch) {
+  const isEnvObject = envOrKey && typeof envOrKey === "object";
+  const apiKey = isEnvObject ? envOrKey.GEMINI_API_KEY : envOrKey;
+  const model = isEnvObject ? resolveGeminiModel(envOrKey) : DEFAULT_GEMINI_MODEL;
+
+  if (!apiKey) {
+    return async () => {
+      throw createGeminiError(
+        503,
+        "QAssist is not configured. Set GEMINI_API_KEY as a Cloudflare secret.",
+      );
+    };
+  }
+
+  return async (question, { history = [], workspaceContext = null } = {}) => {
+    const prompt = buildGeminiPrompt({ question, history, workspaceContext });
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const timeoutSignal =
+          typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+            ? AbortSignal.timeout(25000)
+            : undefined;
+
+        const response = await fetchImpl(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+          ...(timeoutSignal ? { signal: timeoutSignal } : {}),
+        });
+
+        if (!response.ok) {
+          if (response.status === 429) {
+            throw createGeminiError(429, "QAssist is currently rate-limited. Please wait a moment and try again.");
+          }
+          if (response.status === 404) {
+            throw createGeminiError(503, "The configured Gemini model is unavailable. Check GEMINI_MODEL.");
+          }
+          if (response.status === 401 || response.status === 403) {
+            throw createGeminiError(503, "QAssist could not authenticate with Gemini. Check GEMINI_API_KEY.");
+          }
+          const error = createGeminiError(
+            response.status >= 500 ? 503 : response.status,
+            `Gemini request failed (${response.status}).`,
+          );
+          error.upstreamStatus = response.status;
+          throw error;
+        }
+
+        const payload = await response.json();
+        const reply = payload.candidates?.[0]?.content?.parts
+          ?.map((part) => part.text || "")
+          .join("");
+        if (typeof reply !== "string" || !reply.trim()) {
+          throw createGeminiError(503, "QAssist returned an empty response. Please try again.");
+        }
+        return reply.trim();
+      } catch (error) {
+        if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+          if (attempt === 3) {
+            throw createGeminiError(504, "QAssist timed out waiting for Gemini. Please try again.");
+          }
+        } else {
+          const status = error?.upstreamStatus ?? error?.status;
+          const retryable = [429, 500, 502, 503, 504].includes(status) || error instanceof TypeError;
+          if (!retryable || attempt === 3) {
+            if (error?.isQAssistError) throw error;
+            if (error instanceof TypeError) {
+              throw createGeminiError(503, "Unable to reach Gemini right now. Please try again shortly.");
+            }
+            throw createGeminiError(503, "QAssist is temporarily unavailable. Please try again shortly.");
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+      }
+    }
+
+    throw createGeminiError(503, "QAssist could not complete the request.");
+  };
+}
