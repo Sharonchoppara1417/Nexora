@@ -1,0 +1,25 @@
+﻿{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "researchflow",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-12-17",
+  "workers_dev": true,
+  "vars": {
+    "GEMINI_MODEL": "gemini-3.5-flash-lite"
+  },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"],
+    "not_found_handling": "single-page-application"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "researchflow",
+      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
+      "migrations_dir": "./migrations"
+    }
+  ]
+}
+
