@@ -19,6 +19,28 @@ It is built with React and Vite, with a Cloudflare Worker backend, Cloudflare D1
 - **Workspace data:** Store and manage user-specific workspace information.
 - **Responsive interface:** Light and dark themes with responsive layouts.
 
+## 📸 Application Screenshots
+
+Explore Nexora's interface and key features.
+
+### Dashboard
+![Nexora Dashboard](public/screenshots/dashboard.png)
+
+### Notes
+![Nexora Notes](public/screenshots/notes.png)
+
+### Projects
+![Nexora Projects](public/screenshots/projects.png)
+
+### Tasks
+![Nexora Tasks](public/screenshots/tasks.png)
+
+### AI Assistant
+![Nexora AI Assistant](public/screenshots/AI-Assistant.png)
+
+### Dark Theme
+![Nexora Dark Theme](public/screenshots/dark-theme.png)
+
 ## Technology stack
 
 | Layer | Technology |
