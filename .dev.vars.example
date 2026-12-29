@@ -1,0 +1,6 @@
+# Local Cloudflare Worker secrets (copy to .dev.vars for local wrangler dev; never commit .dev.vars)
+GEMINI_API_KEY=
+# Optional Gemini model override (defaults to GEMINI_MODEL in wrangler.jsonc)
+# GEMINI_MODEL=gemini-3.5-flash-lite
+# Optional comma-separated list of additional allowed origins for mutating API requests
+# ALLOWED_ORIGINS=https://your-custom-domain.example
