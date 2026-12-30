@@ -29,9 +29,12 @@ function QAssistPanel({
   onChatInputChange,
   onSendMessage,
   onNewChat,
+  onClearConversations,
   onSelectConversation,
   onRenameConversation,
   onDeleteConversation,
+  onNavigateToReference,
+  hasWorkspaceData = true,
   isLoading,
   isLoadingConversation,
   isLoadingWorkspace,
@@ -112,6 +115,18 @@ function QAssistPanel({
           >
             History ({conversations.length})
           </button>
+
+          {(messages.length > 0 || conversations.length > 0) && (
+            <button
+              type="button"
+              className="qassist-action-button"
+              onClick={onClearConversations}
+              disabled={isLoading || isLoadingWorkspace || isSaving}
+              title="Clear all conversations"
+            >
+              Clear
+            </button>
+          )}
         </div>
       </div>
 
@@ -226,8 +241,9 @@ function QAssistPanel({
           <div className="qassist-empty-state">
             <h4>Ask QAssist anything</h4>
             <p>
-              Get clear explanations or ask about your saved projects, tasks, notes,
-              areas, and resources.
+              {hasWorkspaceData
+                ? "Get clear explanations or ask about your saved projects, tasks, notes, areas, and resources."
+                : "Your workspace has no saved items yet. Add notes, projects, tasks, areas, or resources to ask workspace-grounded questions."}
             </p>
             <div className="qassist-suggestions">
               {QUICK_PROMPTS.map((prompt) => (
@@ -251,15 +267,33 @@ function QAssistPanel({
               )}
               <div className="message-content">
                 {message.type === "assistant" ? (
-                  <ReactMarkdown
-                    components={{
-                      a: ({ node: _node, ...props }) => (
-                        <a {...props} target="_blank" rel="noopener noreferrer" />
-                      ),
-                    }}
-                  >
-                    {message.text}
-                  </ReactMarkdown>
+                  <>
+                    <ReactMarkdown
+                      components={{
+                        a: ({ node: _node, ...props }) => (
+                          <a {...props} target="_blank" rel="noopener noreferrer" />
+                        ),
+                      }}
+                    >
+                      {message.text}
+                    </ReactMarkdown>
+                    {Array.isArray(message.references) && message.references.length > 0 && (
+                      <div className="qassist-references" aria-label="Referenced workspace items">
+                        {message.references.map((ref) => (
+                          <button
+                            key={`${ref.type}-${ref.id}`}
+                            type="button"
+                            className="qassist-reference-chip"
+                            onClick={() => onNavigateToReference?.(ref)}
+                            title={`Open ${ref.page}: ${ref.title}`}
+                          >
+                            <span className="qassist-reference-type">{ref.type}</span>
+                            <span>{ref.title}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>
                 ) : (
                   <p>{message.text}</p>
                 )}

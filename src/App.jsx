@@ -70,9 +70,19 @@ const initialResources = [
 ];
 
 import { useState,useEffect,useRef } from "react";
+import AnalyticsPage from "./AnalyticsPage";
 import { apiRequest } from "./api";
+import AttachmentSection from "./AttachmentSection";
 import Auth from "./Auth";
+import CalendarPage from "./CalendarPage";
+import { formatShortDate, getTaskDeadlineStatus, REMINDER_OFFSET_OPTIONS, toIsoDate } from "./calendarUtils";
+import GlobalSearch from "./GlobalSearch";
+import KanbanPage from "./KanbanPage";
+import NoteSummarizerModal from "./NoteSummarizerModal";
+import ProjectPlannerModal from "./ProjectPlannerModal";
 import QAssistPanel from "./QAssistPanel";
+import RecycleBinPage from "./RecycleBinPage";
+import RemindersModal from "./RemindersModal";
 import "./App.css";
 
 const menuItems = [
@@ -81,7 +91,11 @@ const menuItems = [
   { label: "Projects" },
   { label: "Areas" },
   { label: "Tasks" },
+  { label: "Calendar" },
+  { label: "Kanban" },
+  { label: "Analytics" },
   { label: "Resources" },
+  { label: "Recycle Bin" },
 ];
 
 const navigationIconPaths = {
@@ -90,7 +104,11 @@ const navigationIconPaths = {
   Projects: ["M3.75 8h16.5v11.25H3.75z", "M8 8V5.75h8V8", "M3.75 12h16.5", "M10 12v2h4v-2"],
   Areas: ["M4 4h6v6H4z", "M14 4h6v6h-6z", "M4 14h6v6H4z", "M14 14h6v6h-6z"],
   Tasks: ["M4.5 5.5h2v2h-2z", "M10 6.5h9.5", "M4.5 11h2v2h-2z", "M10 12h9.5", "M4.5 16.5h2v2h-2z", "M10 17.5h9.5"],
+  Calendar: ["M4 5.5h16v14.5H4z", "M4 9.5h16", "M8 3.5v4", "M16 3.5v4"],
+  Kanban: ["M4 4h4.5v16H4z", "M10.25 4h4.5v11h-4.5z", "M16.5 4H21v14h-4.5z"],
+  Analytics: ["M4 19h16", "M6.5 16V11", "M11.5 16V7", "M16.5 16V4"],
   Resources: ["M6 4h12v16l-6-3.5L6 20z"],
+  "Recycle Bin": ["M4 7h16", "M9 7V4h6v3", "M6 7l1 13h10l1-13", "M10 11v6", "M14 11v6"],
   Settings: ["M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z", "M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-1.6 2.77-.1-.03a1.7 1.7 0 0 0-1.8.43l-.06.06h-3.2l-.02-.1a1.7 1.7 0 0 0-1.22-1.34l-.09-.03-1.6-2.77.07-.08a1.7 1.7 0 0 0 .35-1.84l-.04-.1v-3.2l.1-.03a1.7 1.7 0 0 0 1.23-1.33l.02-.1h3.2l.07.07a1.7 1.7 0 0 0 1.8.42l.1-.03 1.6 2.77-.07.08A1.7 1.7 0 0 0 19.4 15z"],
 };
 
@@ -166,6 +184,10 @@ function App() {
   const [activePage, setActivePage] = useState("Home");
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [isRemindersOpen, setIsRemindersOpen] = useState(false);
+  const [summarizingNote, setSummarizingNote] = useState(null);
+  const [isPlannerOpen, setIsPlannerOpen] = useState(false);
   const [formErrors, setFormErrors] = useState({});
   const [toast, setToast] = useState({
   message: "",
@@ -186,6 +208,9 @@ function App() {
 const [theme, setTheme] = useState(() => {
   return localStorage.getItem("researchflow_theme") || "dark";
 });
+const [timezone, setTimezone] = useState("UTC");
+const [reminders, setReminders] = useState([]);
+const [attachments, setAttachments] = useState([]);
 
 const [profileInput, setProfileInput] = useState(() => {
   return localStorage.getItem("researchflow_username") || "User";
@@ -194,6 +219,7 @@ const [profileInput, setProfileInput] = useState(() => {
 
 const [editingNoteId, setEditingNoteId] = useState(null);
 const [noteEditValue, setNoteEditValue] = useState("");
+const [noteEditContent, setNoteEditContent] = useState("");
 const [projects, setProjects] = useState(() => readStoredArray("researchflow_projects", initialProjects));
 const [tasks, setTasks] = useState(() => readStoredArray("researchflow_tasks", initialTasks));
 const [projectName, setProjectName] = useState("");
@@ -220,6 +246,11 @@ const [filterResourceCategory, setFilterResourceCategory] = useState("All");
 
 const [taskTitle, setTaskTitle] = useState("");
 const [taskProject, setTaskProject] = useState(initialProjects[0]?.id || "");
+const [taskDueDate, setTaskDueDate] = useState("");
+const [taskReminderOffset, setTaskReminderOffset] = useState("");
+const [taskRecurrenceFreq, setTaskRecurrenceFreq] = useState("");
+const [taskRecurrenceInterval, setTaskRecurrenceInterval] = useState(1);
+const [taskRecurrenceEndDate, setTaskRecurrenceEndDate] = useState("");
 const [isTaskFormOpen, setIsTaskFormOpen] = useState(false);
   const [captureType, setCaptureType] = useState("Web");
   const [captureValue, setCaptureValue] = useState("");
@@ -329,6 +360,8 @@ useEffect(() => {
       setNotes(workspace.notes);
       setAreas(workspace.areas);
       setResources(workspace.resources);
+      setReminders(workspace.reminders || []);
+      setAttachments(workspace.attachments || []);
       setConversations(workspace.conversations || []);
       setActiveConversationId(workspace.activeConversationId ?? null);
       setMessages(workspace.messages || []);
@@ -337,6 +370,7 @@ useEffect(() => {
       setDisplayName(workspace.settings.profile);
       setProfileInput(workspace.settings.profile);
       setTheme(workspace.settings.theme);
+      setTimezone(workspace.settings.timezone || "UTC");
       setTaskProject(workspace.projects[0]?.id || "");
     } catch (error) {
       if (cancelled) return;
@@ -407,6 +441,21 @@ useEffect(() => {
     }
   };
 }, [confirmDialog.isOpen]);
+
+useEffect(() => {
+  if (!authenticatedUser) return undefined;
+
+  function handleGlobalShortcut(event) {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+      if (confirmDialog.isOpen) return;
+      event.preventDefault();
+      setIsSearchOpen((open) => !open);
+    }
+  }
+
+  document.addEventListener("keydown", handleGlobalShortcut);
+  return () => document.removeEventListener("keydown", handleGlobalShortcut);
+}, [authenticatedUser, confirmDialog.isOpen]);
 
 
 function validateText(value, fieldName, minLength = 2) {
@@ -740,6 +789,19 @@ async function changeTheme(newTheme) {
   });
 }
 
+async function changeTimezone(nextTimezone) {
+  await runMutation(async () => {
+    const settings = await apiRequest("/settings", {
+      method: "PUT",
+      body: { timezone: nextTimezone },
+    });
+    setTimezone(settings.timezone || "UTC");
+    const updatedReminders = await apiRequest("/reminders");
+    setReminders(updatedReminders || []);
+    showToast("Timezone updated!", "success");
+  });
+}
+
 function exportWorkspace() {
   const workspaceData = {
     profile: displayName,
@@ -807,6 +869,13 @@ function resetWorkspace() {
         setResourceTitle("");
         setResourceUrl("");
         setTaskTitle("");
+        setTaskDueDate("");
+        setTaskReminderOffset("");
+        setTaskRecurrenceFreq("");
+        setTaskRecurrenceInterval(1);
+        setTaskRecurrenceEndDate("");
+        setReminders([]);
+        setAttachments([]);
         setChatInput("");
         setCaptureValue("");
         setEditingProjectId(null);
@@ -834,18 +903,160 @@ async function addTask(event) {
     return;
   }
 
+  if (taskReminderOffset !== "" && !taskDueDate) {
+    setFormErrors((prev) => ({
+      ...prev,
+      "Task reminder": "Select a due date before setting a reminder.",
+    }));
+    return;
+  }
+  if (taskRecurrenceFreq && !taskDueDate) {
+    setFormErrors((prev) => ({
+      ...prev,
+      "Task recurrence": "Select a start/due date for recurring tasks.",
+    }));
+    return;
+  }
+  if (taskRecurrenceFreq && taskRecurrenceEndDate && taskRecurrenceEndDate < taskDueDate) {
+    setFormErrors((prev) => ({
+      ...prev,
+      "Task recurrence": "Recurrence end date must be on or after the start date.",
+    }));
+    return;
+  }
+
   const taskData = {
     title: taskTitle.trim(),
     projectId: Number(taskProject),
     completed: false,
+    dueDate: taskDueDate || null,
+    reminderOffsetMinutes: taskReminderOffset === "" ? null : Number(taskReminderOffset),
+    recurrence: taskRecurrenceFreq
+      ? {
+          frequency: taskRecurrenceFreq,
+          intervalCount: Number(taskRecurrenceInterval) || 1,
+          startDate: taskDueDate,
+          endDate: taskRecurrenceEndDate || null,
+          status: "active",
+        }
+      : null,
   };
 
   await runMutation(async () => {
     const savedTask = await apiRequest("/tasks", { method: "POST", body: taskData });
-    setTasks((prevTasks) => [...prevTasks, savedTask]);
+    if (taskRecurrenceFreq) {
+      const workspace = await apiRequest("/workspace");
+      setTasks(workspace.tasks);
+      setReminders(workspace.reminders || []);
+    } else {
+      setTasks((prevTasks) => [...prevTasks, savedTask]);
+      if (taskReminderOffset !== "") {
+        const updatedReminders = await apiRequest("/reminders");
+        setReminders(updatedReminders || []);
+      }
+    }
     setTaskTitle("");
+    setTaskDueDate("");
+    setTaskReminderOffset("");
+    setTaskRecurrenceFreq("");
+    setTaskRecurrenceInterval(1);
+    setTaskRecurrenceEndDate("");
     clearFormError("Task title");
     clearFormError("Task project");
+    clearFormError("Task reminder");
+    clearFormError("Task recurrence");
+  });
+}
+
+async function updateRecurrenceStatus(recurrenceId, status) {
+  await runMutation(async () => {
+    await apiRequest(`/recurrences/${recurrenceId}`, {
+      method: "PUT",
+      body: { status },
+    });
+    const workspace = await apiRequest("/workspace");
+    setTasks(workspace.tasks);
+    setReminders(workspace.reminders || []);
+    showToast(`Recurrence ${status}.`, "success");
+  });
+}
+
+async function toggleSkipTask(task) {
+  await runMutation(async () => {
+    const updated = await apiRequest(`/tasks/${task.id}`, {
+      method: "PUT",
+      body: { isSkipped: !task.isSkipped },
+    });
+    setTasks((prev) => prev.map((item) => (item.id === task.id ? updated : item)));
+    const updatedReminders = await apiRequest("/reminders");
+    setReminders(updatedReminders || []);
+  });
+}
+
+async function updateReminderStatus(reminderId, status) {
+  await runMutation(async () => {
+    await apiRequest(`/reminders/${reminderId}`, {
+      method: "PUT",
+      body: { status },
+    });
+    const updatedReminders = await apiRequest("/reminders");
+    setReminders(updatedReminders || []);
+    showToast(status === "handled" ? "Reminder marked as handled." : "Reminder dismissed.", "success");
+  });
+}
+
+async function refreshWorkspaceCollections() {
+  const workspace = await apiRequest("/workspace");
+  setProjects(workspace.projects);
+  setTasks(workspace.tasks);
+  setNotes(workspace.notes);
+  setAreas(workspace.areas);
+  setResources(workspace.resources);
+  setReminders(workspace.reminders || []);
+  setAttachments(workspace.attachments || []);
+}
+
+function handleAttachmentUploaded(attachment) {
+  setAttachments((prev) => [attachment, ...prev]);
+}
+
+function handleAttachmentDeleted(attachmentId) {
+  setAttachments((prev) => prev.filter((item) => item.id !== attachmentId));
+}
+
+function deleteTask(taskId) {
+  openConfirmDialog(
+    "Delete task",
+    "Move this task to the Recycle Bin?",
+    () => {
+      void runMutation(async () => {
+        await apiRequest(`/tasks/${taskId}`, { method: "DELETE" });
+        setTasks((prev) => prev.filter((item) => item.id !== taskId));
+        setReminders((prev) => prev.filter((item) => item.taskId !== taskId));
+        showToast("Task moved to Recycle Bin.", "success");
+      });
+    },
+  );
+}
+
+async function createTaskFromCalendar(taskData) {
+  return runMutation(async () => {
+    const savedTask = await apiRequest("/tasks", { method: "POST", body: taskData });
+    setTasks((prevTasks) => [...prevTasks, savedTask]);
+    showToast("Task scheduled successfully!", "success");
+  });
+}
+
+async function updateTaskFromCalendar(taskId, updates) {
+  return runMutation(async () => {
+    const savedTask = await apiRequest(`/tasks/${taskId}`, {
+      method: "PUT",
+      body: updates,
+    });
+    setTasks((prevTasks) =>
+      prevTasks.map((item) => (item.id === taskId ? savedTask : item)),
+    );
+    showToast("Task deadline updated!", "success");
   });
 }
 
@@ -887,11 +1098,13 @@ async function saveCapture() {
 function startEditNote(note) {
   setEditingNoteId(note.id);
   setNoteEditValue(note.title);
+  setNoteEditContent(note.content || "");
 }
 
 function cancelEditNote() {
   setEditingNoteId(null);
   setNoteEditValue("");
+  setNoteEditContent("");
 }
 
 async function saveNoteEdit() {
@@ -900,7 +1113,7 @@ async function saveNoteEdit() {
   const updated = await runMutation(async () => {
     const savedNote = await apiRequest(`/notes/${editingNoteId}`, {
       method: "PUT",
-      body: { title: noteEditValue.trim() },
+      body: { title: noteEditValue.trim(), content: noteEditContent },
     });
 
     setNotes((prevNotes) =>
@@ -914,6 +1127,32 @@ async function saveNoteEdit() {
   });
 
   return updated;
+}
+
+async function createNoteFromSummary(notePayload) {
+  return runMutation(async () => {
+    const savedNote = await apiRequest("/notes", {
+      method: "POST",
+      body: notePayload,
+    });
+    setNotes((prevNotes) => [savedNote, ...prevNotes]);
+    showToast("Summary saved as a new note!", "success");
+  });
+}
+
+async function createTasksFromSummary(taskItems) {
+  return runMutation(async () => {
+    const created = [];
+    for (const item of taskItems) {
+      const savedTask = await apiRequest("/tasks", {
+        method: "POST",
+        body: item,
+      });
+      created.push(savedTask);
+    }
+    setTasks((prev) => [...prev, ...created]);
+    showToast(`Created ${created.length} ${created.length === 1 ? "task" : "tasks"} from summary!`, "success");
+  });
 }
 
 function deleteNote(noteId) {
@@ -946,11 +1185,22 @@ function openNoteCapture() {
   captureInputRef.current?.focus();
 }
  
-function startNewChat() {
-  setActiveConversationId(null);
-  setMessages([]);
-  setChatError("");
-  setFailedChatPrompt("");
+function clearAllConversations() {
+  openConfirmDialog(
+    "Clear QAssist conversations",
+    "Delete all saved QAssist conversations? This cannot be undone.",
+    () => {
+      void runMutation(async () => {
+        await apiRequest("/messages", { method: "DELETE" });
+        setConversations([]);
+        setActiveConversationId(null);
+        setMessages([]);
+        setChatError("");
+        setFailedChatPrompt("");
+        showToast("All QAssist conversations cleared.", "success");
+      });
+    },
+  );
 }
 
 async function selectConversation(conversationId) {
@@ -1059,7 +1309,8 @@ async function sendMessage(overrideQuestion) {
             {
                 id: `assistant-${Date.now()}`,
                 type: "assistant",
-                text: data.reply
+                text: data.reply,
+                references: data.references || [],
             }
         ]);
 
@@ -1138,16 +1389,23 @@ const filteredResources = resources.filter((resource) => {
 });
 
 
-function resetSessionState() {
+  const activeRemindersCount = reminders.filter((item) => item.status === "pending").length;
+  const overdueRemindersCount = reminders.filter((item) => item.isOverdue).length;
+
+  function resetSessionState() {
   setAuthenticatedUser(null);
   setActivePage("Home");
   setIsMobileNavOpen(false);
   setIsSidebarCollapsed(false);
+  setIsSearchOpen(false);
+  setIsRemindersOpen(false);
   setProjects([]);
   setTasks([]);
   setNotes([]);
   setAreas([]);
   setResources([]);
+  setReminders([]);
+  setAttachments([]);
   setMessages([]);
   setConversations([]);
   setActiveConversationId(null);
@@ -1156,7 +1414,13 @@ function resetSessionState() {
   setDisplayName("User");
   setProfileInput("User");
   setTheme("dark");
+  setTimezone("UTC");
   setTaskProject("");
+  setTaskDueDate("");
+  setTaskReminderOffset("");
+  setTaskRecurrenceFreq("");
+  setTaskRecurrenceInterval(1);
+  setTaskRecurrenceEndDate("");
   setWorkspaceError("");
   setFormErrors({});
   setEditingProjectId(null);
@@ -1167,6 +1431,20 @@ function resetSessionState() {
   setNoteEditValue("");
   closeConfirmDialog();
 }
+
+function handleSelectSearchResult(item) {
+  setIsSearchOpen(false);
+  setIsMobileNavOpen(false);
+  if (item.groupKey === "resources") {
+    setSearchResource("");
+    setFilterResourceCategory("All");
+  }
+  setActivePage(item.page);
+}
+
+const isMacPlatform =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
 
 async function handleLogout() {
   if (isLoggingOut) return;
@@ -1259,7 +1537,57 @@ if (!authenticatedUser) {
             </section>
           </div>
         )}
-      <aside className="sidebar" aria-label="Primary navigation" inert={confirmDialog.isOpen}>
+        {isSearchOpen && (
+          <GlobalSearch
+            onClose={() => setIsSearchOpen(false)}
+            onSelectResult={handleSelectSearchResult}
+            onSessionExpired={() => {
+              resetSessionState();
+              showToast("Your session expired. Please log in again.", "error");
+            }}
+          />
+        )}
+        {isRemindersOpen && (
+          <RemindersModal
+            reminders={reminders}
+            timeZone={timezone}
+            isSaving={isSaving}
+            onClose={() => setIsRemindersOpen(false)}
+            onUpdateReminderStatus={updateReminderStatus}
+          />
+        )}
+        {summarizingNote && (
+          <NoteSummarizerModal
+            note={summarizingNote}
+            projects={projects}
+            isSaving={isSaving}
+            onClose={() => setSummarizingNote(null)}
+            onCreateNote={createNoteFromSummary}
+            onCreateTasks={createTasksFromSummary}
+            onShowToast={showToast}
+            onSessionExpired={() => {
+              resetSessionState();
+              showToast("Your session expired. Please log in again.", "error");
+            }}
+          />
+        )}
+        {isPlannerOpen && (
+          <ProjectPlannerModal
+            isSaving={isSaving}
+            onClose={() => setIsPlannerOpen(false)}
+            onPlanSaved={({ project, tasks: savedTasks }) => {
+              setProjects((prev) => [...prev, project]);
+              setTasks((prev) => [...prev, ...savedTasks]);
+              if (!taskProject) setTaskProject(project.id);
+            }}
+            onShowToast={showToast}
+            onSessionExpired={() => {
+              resetSessionState();
+              showToast("Your session expired. Please log in again.", "error");
+            }}
+          />
+        )}
+      <aside className="sidebar" aria-label="Primary navigation" inert={confirmDialog.isOpen || isSearchOpen || isRemindersOpen}>
         <div className="sidebar-brand-row">
           <div className="brand-lockup">
             <div className="brand" aria-hidden="true">N</div>
@@ -1331,7 +1659,7 @@ if (!authenticatedUser) {
 </button>
       </aside>
 
-      <main className="main-content" id="main-content" inert={confirmDialog.isOpen}>
+      <main className="main-content" id="main-content" inert={confirmDialog.isOpen || isSearchOpen || isRemindersOpen}>
         <header className="page-header">
           <div>
             <h1>{activePage}</h1>
@@ -1339,6 +1667,42 @@ if (!authenticatedUser) {
           </div>
           
           <div className="header-actions">
+            <button
+              type="button"
+              className={`reminders-trigger-button ${overdueRemindersCount > 0 ? "has-overdue" : ""}`}
+              aria-label={`Open reminders (${activeRemindersCount} active)`}
+              onClick={() => setIsRemindersOpen(true)}
+            >
+              <span>Reminders</span>
+              {activeRemindersCount > 0 && (
+                <span className="reminders-count-badge">{activeRemindersCount}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              className="global-search-trigger"
+              aria-label={`Search workspace (${isMacPlatform ? "Cmd+K" : "Ctrl+K"})`}
+              title={`Search workspace (${isMacPlatform ? "Cmd+K" : "Ctrl+K"})`}
+              onClick={() => setIsSearchOpen(true)}
+            >
+              <svg
+                className="global-search-trigger-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" />
+              </svg>
+              <span className="global-search-trigger-label">Search</span>
+              <kbd className="global-search-shortcut" aria-hidden="true">
+                {isMacPlatform ? "⌘K" : "Ctrl K"}
+              </kbd>
+            </button>
             <button
               type="button"
               className="profile"
@@ -1514,7 +1878,17 @@ if (!authenticatedUser) {
         <h2>My Projects</h2>
         <p>Create and organize your projects.</p>
       </div>
-      <span className="count-label">{projects.length} {projects.length === 1 ? "Project" : "Projects"}</span>
+      <div className="projects-heading-actions">
+        <span className="count-label">{projects.length} {projects.length === 1 ? "Project" : "Projects"}</span>
+        <button
+          type="button"
+          className="calendar-new-task-btn"
+          disabled={isLoadingWorkspace || isSaving}
+          onClick={() => setIsPlannerOpen(true)}
+        >
+          AI Project Planner
+        </button>
+      </div>
     </div>
 
     {projects.length === 0 && (
@@ -1596,33 +1970,49 @@ if (!authenticatedUser) {
     {projects.length > 0 && (
     <div className="workspace-list" role="list" aria-label="Projects">
       {projects.map((project) => (
-        <div className="workspace-item" role="listitem" key={project.id}>
-          <div>
-            <h3>{project.name}</h3>
-            <small>
-              {project.category} · {project.priority} Priority
-            </small>
+        <div className="workspace-item workspace-item-with-attachments" role="listitem" key={project.id}>
+          <div className="workspace-item-main-row">
+            <div>
+              <h3>{project.name}</h3>
+              <small>
+                {project.category} · {project.priority} Priority
+              </small>
+            </div>
+
+            <span className="status-label">{project.status}</span>
+
+            <div className="action-buttons">
+              <button
+                type="button"
+                aria-label={`Edit project ${project.name}`}
+                onClick={() => startEditProject(project)}
+              >
+                Edit
+              </button>
+
+              <button
+                type="button"
+                aria-label={`Delete project ${project.name}`}
+                onClick={() => deleteProject(project.id)}
+              >
+                Delete
+              </button>
+            </div>
           </div>
 
-          <span className="status-label">{project.status}</span>
-
-          <div className="action-buttons">
-            <button
-              type="button"
-              aria-label={`Edit project ${project.name}`}
-              onClick={() => startEditProject(project)}
-            >
-              Edit
-            </button>
-
-            <button
-              type="button"
-              aria-label={`Delete project ${project.name}`}
-              onClick={() => deleteProject(project.id)}
-            >
-              Delete
-            </button>
-          </div>
+          <AttachmentSection
+            entityType="project"
+            entityId={project.id}
+            attachments={attachments}
+            disabled={isSaving || isLoadingWorkspace}
+            onUploaded={handleAttachmentUploaded}
+            onDeleted={handleAttachmentDeleted}
+            onShowToast={showToast}
+            onSessionExpired={() => {
+              resetSessionState();
+              showToast("Your session expired. Please log in again.", "error");
+            }}
+          />
         </div>
       ))}
     </div>
@@ -1705,6 +2095,93 @@ if (!authenticatedUser) {
                 )}
               </div>
 
+              <div className="workspace-field">
+                <label htmlFor="task-due-date">Due date (optional)</label>
+                <input
+                  id="task-due-date"
+                  type="date"
+                  value={taskDueDate}
+                  onChange={(event) => {
+                    setTaskDueDate(event.target.value);
+                    clearFormError("Task reminder");
+                    clearFormError("Task recurrence");
+                  }}
+                />
+              </div>
+
+              <div className="workspace-field">
+                <label htmlFor="task-reminder">Reminder</label>
+                <select
+                  id="task-reminder"
+                  value={taskReminderOffset}
+                  onChange={(event) => {
+                    setTaskReminderOffset(event.target.value);
+                    clearFormError("Task reminder");
+                  }}
+                >
+                  {REMINDER_OFFSET_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+                {formErrors["Task reminder"] && (
+                  <small className="form-error" role="alert">
+                    {formErrors["Task reminder"]}
+                  </small>
+                )}
+              </div>
+
+              <div className="workspace-field">
+                <label htmlFor="task-recurrence">Repeat</label>
+                <select
+                  id="task-recurrence"
+                  value={taskRecurrenceFreq}
+                  onChange={(event) => {
+                    setTaskRecurrenceFreq(event.target.value);
+                    clearFormError("Task recurrence");
+                  }}
+                >
+                  <option value="">Does not repeat</option>
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                  <option value="monthly">Monthly</option>
+                </select>
+                {formErrors["Task recurrence"] && (
+                  <small className="form-error" role="alert">
+                    {formErrors["Task recurrence"]}
+                  </small>
+                )}
+              </div>
+
+              {taskRecurrenceFreq && (
+                <>
+                  <div className="workspace-field">
+                    <label htmlFor="task-recurrence-interval">Every (interval)</label>
+                    <input
+                      id="task-recurrence-interval"
+                      type="number"
+                      min="1"
+                      max="365"
+                      value={taskRecurrenceInterval}
+                      onChange={(event) => setTaskRecurrenceInterval(event.target.value)}
+                    />
+                  </div>
+                  <div className="workspace-field">
+                    <label htmlFor="task-recurrence-end">End date (optional)</label>
+                    <input
+                      id="task-recurrence-end"
+                      type="date"
+                      value={taskRecurrenceEndDate}
+                      onChange={(event) => {
+                        setTaskRecurrenceEndDate(event.target.value);
+                        clearFormError("Task recurrence");
+                      }}
+                    />
+                  </div>
+                </>
+              )}
+
               <div className="workspace-form-actions">
                 <button type="submit" disabled={isSaving || isLoadingWorkspace}>+ Add Task</button>
               </div>
@@ -1713,22 +2190,106 @@ if (!authenticatedUser) {
 
             {tasks.length > 0 && (
             <div className="workspace-list task-list" role="list" aria-label="Tasks">
-              {tasks.map((task) => (
-                <div className="workspace-item" role="listitem" key={task.id}>
-                  <label className="task-label">
-                    <input
-                      type="checkbox"
-                      checked={task.completed}
-                      disabled={isSaving || isLoadingWorkspace}
-                      onChange={() => toggleTask(task.id)}
-                    />
-                    <span className={task.completed ? "completed-task" : ""}>
-                      {task.title}
-                    </span>
-                  </label>
-                  <small>{task.project}</small>
+              {tasks.map((task) => {
+                const deadlineStatus = getTaskDeadlineStatus(task, toIsoDate(new Date()));
+                return (
+                <div className={`workspace-item workspace-item-with-attachments ${task.isSkipped ? "task-skipped" : ""}`} role="listitem" key={task.id}>
+                  <div className="workspace-item-main-row">
+                    <label className="task-label">
+                      <input
+                        type="checkbox"
+                        checked={task.completed}
+                        disabled={isSaving || isLoadingWorkspace || task.isSkipped}
+                        onChange={() => toggleTask(task.id)}
+                      />
+                      <span className={task.completed || task.isSkipped ? "completed-task" : ""}>
+                        {task.title}
+                      </span>
+                    </label>
+                    <div className="task-item-meta">
+                      {task.recurrence && (
+                        <span className="task-recurrence-badge">
+                          {task.recurrence.frequency} ({task.recurrence.status})
+                        </span>
+                      )}
+                      {task.reminder && (
+                        <span className="task-reminder-badge">
+                          Reminder: {task.reminder.status}
+                        </span>
+                      )}
+                      {task.dueDate && (
+                        <span className={`calendar-status-badge status-${deadlineStatus}`}>
+                          {formatShortDate(task.dueDate)}
+                        </span>
+                      )}
+                      <small>{task.project}</small>
+                      {task.recurrenceId && (
+                        <button
+                          type="button"
+                          className="secondary-action task-inline-btn"
+                          disabled={isSaving}
+                          onClick={() => void toggleSkipTask(task)}
+                        >
+                          {task.isSkipped ? "Unskip" : "Skip"}
+                        </button>
+                      )}
+                      {task.recurrence && task.recurrence.status === "active" && (
+                        <button
+                          type="button"
+                          className="secondary-action task-inline-btn"
+                          disabled={isSaving}
+                          onClick={() => void updateRecurrenceStatus(task.recurrence.id, "paused")}
+                        >
+                          Pause
+                        </button>
+                      )}
+                      {task.recurrence && task.recurrence.status === "paused" && (
+                        <button
+                          type="button"
+                          className="secondary-action task-inline-btn"
+                          disabled={isSaving}
+                          onClick={() => void updateRecurrenceStatus(task.recurrence.id, "active")}
+                        >
+                          Resume
+                        </button>
+                      )}
+                      {task.recurrence && task.recurrence.status !== "stopped" && (
+                        <button
+                          type="button"
+                          className="secondary-action task-inline-btn"
+                          disabled={isSaving}
+                          onClick={() => void updateRecurrenceStatus(task.recurrence.id, "stopped")}
+                        >
+                          Stop
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="secondary-action task-inline-btn"
+                        aria-label={`Delete task ${task.title}`}
+                        disabled={isSaving}
+                        onClick={() => deleteTask(task.id)}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                  <AttachmentSection
+                    entityType="task"
+                    entityId={task.id}
+                    attachments={attachments}
+                    disabled={isSaving || isLoadingWorkspace}
+                    onUploaded={handleAttachmentUploaded}
+                    onDeleted={handleAttachmentDeleted}
+                    onShowToast={showToast}
+                    onSessionExpired={() => {
+                      resetSessionState();
+                      showToast("Your session expired. Please log in again.", "error");
+                    }}
+                  />
                 </div>
-              ))}
+                );
+              })}
             </div>
             )}
 
@@ -1738,6 +2299,53 @@ if (!authenticatedUser) {
             </p>
             )}
           </section>
+        ) : activePage === "Calendar" ? (
+          <CalendarPage
+            tasks={tasks}
+            projects={projects}
+            isLoadingWorkspace={isLoadingWorkspace}
+            workspaceError={workspaceError}
+            isSaving={isSaving}
+            onRetryWorkspace={() => setWorkspaceRetry((retry) => retry + 1)}
+            onCreateTask={createTaskFromCalendar}
+            onUpdateTask={updateTaskFromCalendar}
+            onToggleTask={toggleTask}
+            onGoToProjects={() => setActivePage("Projects")}
+          />
+        ) : activePage === "Kanban" ? (
+          <KanbanPage
+            tasks={tasks}
+            projects={projects}
+            isLoadingWorkspace={isLoadingWorkspace}
+            workspaceError={workspaceError}
+            isSaving={isSaving}
+            onRetryWorkspace={() => setWorkspaceRetry((retry) => retry + 1)}
+            onCreateTask={createTaskFromCalendar}
+            onUpdateTask={updateTaskFromCalendar}
+            onGoToProjects={() => setActivePage("Projects")}
+          />
+        ) : activePage === "Analytics" ? (
+          <AnalyticsPage
+            tasksCount={tasks.length}
+            projectsCount={projects.length}
+            onSessionExpired={() => {
+              resetSessionState();
+              showToast("Your session expired. Please log in again.", "error");
+            }}
+            onGoToTasks={() => setActivePage("Tasks")}
+          />
+        ) : activePage === "Recycle Bin" ? (
+          <RecycleBinPage
+            timeZone={timezone}
+            isSaving={isSaving}
+            onRestoreComplete={refreshWorkspaceCollections}
+            onOpenConfirm={openConfirmDialog}
+            onShowToast={showToast}
+            onSessionExpired={() => {
+              resetSessionState();
+              showToast("Your session expired. Please log in again.", "error");
+            }}
+          />
         ) : activePage === "Notes" ? (
           <section className="panel page-panel notes-page-panel">
             <div className="page-section-heading">
@@ -1763,55 +2371,91 @@ if (!authenticatedUser) {
                 
 {notes.map((note, index) => (
   <div
-    className="note-row"
+    className="note-row note-row-with-attachments"
     role="listitem"
     key={note.id ?? `${note.title}-${index}`}
   >
-    <span className={`note-dot ${note.color}`}></span>
+    <div className="note-row-top">
+      <span className={`note-dot ${note.color}`}></span>
 
-    <div className="note-main">
-      {editingNoteId === note.id ? (
-        <input
-          type="text"
-          value={noteEditValue}
-          onChange={(event) => setNoteEditValue(event.target.value)}
-          aria-label="Edit note title"
-        />
-      ) : (
-        <span className="note-title">{note.title}</span>
-      )}
-      <div className="note-meta">
-        <span className="note-category">{note.category}</span>
-        <span className="note-date">{note.date}</span>
+      <div className="note-main">
+        {editingNoteId === note.id ? (
+          <div className="note-edit-fields">
+            <input
+              type="text"
+              value={noteEditValue}
+              onChange={(event) => setNoteEditValue(event.target.value)}
+              aria-label="Edit note title"
+            />
+            <textarea
+              rows={3}
+              value={noteEditContent}
+              onChange={(event) => setNoteEditContent(event.target.value)}
+              placeholder="Write note content..."
+              aria-label="Edit note content"
+            />
+          </div>
+        ) : (
+          <span className="note-title">{note.title}</span>
+        )}
+        <div className="note-meta">
+          <span className="note-category">{note.category}</span>
+          <span className="note-date">{note.date}</span>
+        </div>
+      </div>
+
+      <div className="note-actions">
+        {editingNoteId === note.id ? (
+          <>
+            <button type="button" onClick={saveNoteEdit} disabled={isSaving}>Save</button>
+            <button type="button" onClick={cancelEditNote} disabled={isSaving}>Cancel</button>
+          </>
+        ) : (
+          <>
+          {note.id && (
+            <button
+              type="button"
+              onClick={() => setSummarizingNote(note)}
+              disabled={isSaving}
+            >
+              Summarize
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => startEditNote(note)}
+            disabled={isSaving}
+          >
+            Edit
+          </button>
+
+          <button
+            type="button"
+            onClick={() => deleteNote(note.id)}
+            disabled={isSaving}
+          >
+            Delete
+          </button>
+          </>
+        )}
       </div>
     </div>
 
-    <div className="note-actions">
-      {editingNoteId === note.id ? (
-        <>
-          <button type="button" onClick={saveNoteEdit} disabled={isSaving}>Save</button>
-          <button type="button" onClick={cancelEditNote} disabled={isSaving}>Cancel</button>
-        </>
-      ) : (
-        <>
-        <button
-          type="button"
-          onClick={() => startEditNote(note)}
-          disabled={isSaving}
-        >
-          Edit
-        </button>
-
-        <button
-          type="button"
-          onClick={() => deleteNote(note.id)}
-          disabled={isSaving}
-        >
-          Delete
-        </button>
-        </>
-      )}
-    </div>
+    {note.id && (
+      <AttachmentSection
+        entityType="note"
+        entityId={note.id}
+        attachments={attachments}
+        disabled={isSaving || isLoadingWorkspace}
+        onUploaded={handleAttachmentUploaded}
+        onDeleted={handleAttachmentDeleted}
+        onShowToast={showToast}
+        onSessionExpired={() => {
+          resetSessionState();
+          showToast("Your session expired. Please log in again.", "error");
+        }}
+      />
+    )}
   </div>
 ))}
 
@@ -2175,6 +2819,33 @@ if (!authenticatedUser) {
       </div>
 
       <small>Current theme: {theme}</small>
+
+      <div className="workspace-field settings-timezone-field">
+        <label htmlFor="settings-timezone">Timezone (for reminders &amp; recurring dates)</label>
+        <select
+          id="settings-timezone"
+          value={timezone}
+          disabled={isSaving || isLoadingWorkspace}
+          onChange={(event) => void changeTimezone(event.target.value)}
+        >
+          {[
+            "UTC",
+            "America/New_York",
+            "America/Chicago",
+            "America/Denver",
+            "America/Los_Angeles",
+            "Europe/London",
+            "Europe/Berlin",
+            "Asia/Kolkata",
+            "Asia/Tokyo",
+            "Australia/Sydney",
+          ].map((tz) => (
+            <option key={tz} value={tz}>
+              {tz}
+            </option>
+          ))}
+        </select>
+      </div>
     </div>
 
     {/* 3. Data Management */}
@@ -2237,7 +2908,7 @@ if (!authenticatedUser) {
 )}
       </main>
 
-      <aside className="right-panel" aria-label="Assistant and capture tools" inert={confirmDialog.isOpen}>
+      <aside className="right-panel" aria-label="Assistant and capture tools" inert={confirmDialog.isOpen || isSearchOpen || isRemindersOpen}>
         <QAssistPanel
           conversations={conversations}
           activeConversationId={activeConversationId}
@@ -2245,10 +2916,22 @@ if (!authenticatedUser) {
           chatInput={chatInput}
           onChatInputChange={setChatInput}
           onSendMessage={sendMessage}
-          onNewChat={startNewChat}
+          onNewChat={() => {
+            setActiveConversationId(null);
+            setMessages([]);
+            setChatError("");
+            setFailedChatPrompt("");
+          }}
+          onClearConversations={clearAllConversations}
           onSelectConversation={selectConversation}
           onRenameConversation={renameConversation}
           onDeleteConversation={deleteConversation}
+          onNavigateToReference={(ref) => {
+            if (ref?.page) setActivePage(ref.page);
+          }}
+          hasWorkspaceData={
+            projects.length + tasks.length + notes.length + areas.length + resources.length > 0
+          }
           isLoading={isLoading}
           isLoadingConversation={isLoadingConversation}
           isLoadingWorkspace={isLoadingWorkspace}
