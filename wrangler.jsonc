@@ -1,4 +1,4 @@
-﻿{
+{
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "researchflow",
   "main": "worker/index.js",
@@ -17,9 +17,8 @@
     {
       "binding": "DB",
       "database_name": "researchflow",
-      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
+      "database_id": "ef739910-cf15-41a6-bcad-f86068571df3",
       "migrations_dir": "./migrations"
     }
   ]
 }
-
