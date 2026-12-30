@@ -1,18 +1,46 @@
 
 import {
+  ALLOWED_ATTACHMENT_TYPES,
+  ATTACHMENT_ENTITY_TYPES,
+  buildStorageKey,
+  matchesMagicBytes,
+  resolveMaxAttachmentBytes,
+  sanitizeFileName,
+} from "./attachments.js";
+import {
   hashPassword,
   verifyPassword,
   createSessionToken,
   hashSessionToken,
 } from "./auth.js";
 import {
+  buildWorkspaceReferences,
+  createGeminiNoteSummarizer,
+  createGeminiProjectPlanner,
   createGeminiResponder,
   deriveConversationTitle,
+  MAX_SUMMARIZE_NOTE_CHARS,
+  parseNoteSummaryResponse,
+  parseProjectPlanResponse,
   selectWorkspaceContext,
 } from "./qassist.js";
+import {
+  addUtcDays,
+  computeRemindAtIso,
+  generateOccurrenceDates,
+  isValidTimeZone,
+  RECURRENCE_FREQUENCIES,
+  RECURRENCE_STATUSES,
+  REMINDER_STATUSES,
+  todayInTimeZone,
+} from "./recurrence.js";
 
 const SESSION_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_JSON_BODY_BYTES = 1024 * 1024;
+const MAX_SEARCH_QUERY_LENGTH = 120;
+const SEARCH_CATEGORY_LIMIT = 8;
+const TASK_STATUSES = new Set(["To Do", "In Progress", "Done"]);
+const TASK_PRIORITIES = new Set(["Low", "Medium", "High"]);
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
@@ -115,6 +143,36 @@ function booleanValue(value, label) {
   return value ? 1 : 0;
 }
 
+function optionalDueDate(value) {
+  if (value === undefined || value === null || value === "") {
+    return null;
+  }
+  if (typeof value !== "string") {
+    throw new HttpError(400, "Due date must be a valid YYYY-MM-DD date string.");
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!match) {
+    throw new HttpError(400, "Due date must use YYYY-MM-DD format.");
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    throw new HttpError(400, "Due date is not a valid calendar date.");
+  }
+
+  return trimmed;
+}
+
 function validateProject(input) {
   return {
     name: requiredText(input.name, "Project name", { min: 2, max: 120 }),
@@ -177,12 +235,248 @@ function getProjectId(input, projects) {
   return Number(project.id);
 }
 
-function validateTask(input, projects) {
+function validateTaskStatus(value, fallbackCompleted = 0) {
+  if (value === undefined || value === null || value === "") {
+    return fallbackCompleted ? "Done" : "To Do";
+  }
+  if (typeof value !== "string" || !TASK_STATUSES.has(value)) {
+    throw new HttpError(400, "Task status must be To Do, In Progress, or Done.");
+  }
+  return value;
+}
+
+function validateTaskPriority(value) {
+  if (value === undefined || value === null || value === "") {
+    return "Medium";
+  }
+  if (typeof value !== "string" || !TASK_PRIORITIES.has(value)) {
+    throw new HttpError(400, "Task priority must be Low, Medium, or High.");
+  }
+  return value;
+}
+
+function validateTask(input, projects, currentTask = null) {
+  let completed;
+  let status;
+
+  if (input.status !== undefined) {
+    status = validateTaskStatus(input.status);
+    completed = status === "Done" ? 1 : 0;
+  } else if (input.completed !== undefined) {
+    completed = booleanValue(input.completed, "Task completion");
+    if (completed) {
+      status = "Done";
+    } else {
+      status = currentTask?.status && currentTask.status !== "Done"
+        ? validateTaskStatus(currentTask.status, 0)
+        : "To Do";
+    }
+  } else {
+    completed = currentTask ? (currentTask.completed ? 1 : 0) : 0;
+    status = currentTask ? validateTaskStatus(currentTask.status, completed) : "To Do";
+  }
+
   return {
     title: requiredText(input.title, "Task title", { min: 2, max: 240 }),
     projectId: getProjectId(input, projects),
-    completed: input.completed === undefined ? 0 : booleanValue(input.completed, "Task completion"),
+    completed,
+    status,
+    priority: validateTaskPriority(
+      input.priority !== undefined ? input.priority : currentTask?.priority,
+    ),
+    dueDate: optionalDueDate(input.dueDate),
+    isSkipped: input.isSkipped === undefined
+      ? (currentTask?.isSkipped ? 1 : 0)
+      : booleanValue(input.isSkipped, "Task skipped flag"),
   };
+}
+
+function validateRecurrenceInput(input, fallbackStartDate = null) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new HttpError(400, "Recurrence configuration must be an object.");
+  }
+
+  const frequency = typeof input.frequency === "string"
+    ? input.frequency.trim().toLowerCase()
+    : "";
+  if (!RECURRENCE_FREQUENCIES.has(frequency)) {
+    throw new HttpError(400, "Recurrence frequency must be daily, weekly, or monthly.");
+  }
+
+  const rawInterval = input.intervalCount === undefined ? 1 : Number(input.intervalCount);
+  if (!Number.isInteger(rawInterval) || rawInterval < 1 || rawInterval > 365) {
+    throw new HttpError(400, "Recurrence interval must be an integer between 1 and 365.");
+  }
+
+  const startDate = optionalDueDate(input.startDate) || fallbackStartDate;
+  if (!startDate) {
+    throw new HttpError(400, "Recurrence start date is required in YYYY-MM-DD format.");
+  }
+
+  const endDate = optionalDueDate(input.endDate);
+  if (endDate && endDate < startDate) {
+    throw new HttpError(400, "Recurrence end date must be on or after the start date.");
+  }
+
+  const status = input.status === undefined
+    ? "active"
+    : String(input.status).trim().toLowerCase();
+  if (!RECURRENCE_STATUSES.has(status)) {
+    throw new HttpError(400, "Recurrence status must be active, paused, or stopped.");
+  }
+
+  return {
+    frequency,
+    intervalCount: rawInterval,
+    startDate,
+    endDate,
+    status,
+  };
+}
+
+function validateReminderOffset(value) {
+  if (value === undefined || value === null || value === "") {
+    return null;
+  }
+  const minutes = Number(value);
+  if (!Number.isInteger(minutes) || minutes < 0 || minutes > 43200) {
+    throw new HttpError(400, "Reminder timing must be between 0 and 43200 minutes.");
+  }
+  return minutes;
+}
+
+async function getUserTimeZone(db, userId) {
+  const row = await first(
+    db,
+    "SELECT timezone FROM user_settings WHERE user_id = ?",
+    userId,
+  );
+  return row?.timezone && isValidTimeZone(row.timezone) ? row.timezone : "UTC";
+}
+
+async function materializeUserRecurrences(db, userId) {
+  const timeZone = await getUserTimeZone(db, userId);
+  const horizonDate = addUtcDays(todayInTimeZone(timeZone), 30);
+
+  const recurrences = await all(db, `
+    SELECT
+      r.id AS recurrenceId,
+      r.template_task_id AS templateTaskId,
+      r.frequency,
+      r.interval_count AS intervalCount,
+      r.start_date AS startDate,
+      r.end_date AS endDate,
+      t.title,
+      t.project_id AS projectId,
+      t.priority
+    FROM task_recurrences r
+    JOIN tasks t ON t.id = r.template_task_id
+    WHERE r.user_id = ? AND t.user_id = ? AND t.deleted_at IS NULL AND r.status = 'active'
+  `, userId, userId);
+
+  if (recurrences.length === 0) return;
+
+  const statements = [];
+  for (const rec of recurrences) {
+    const dates = generateOccurrenceDates({
+      frequency: rec.frequency,
+      intervalCount: Number(rec.intervalCount || 1),
+      startDate: rec.startDate,
+      endDate: rec.endDate,
+      horizonDate,
+    });
+
+    for (const occDate of dates) {
+      statements.push(statement(db, `
+        INSERT OR IGNORE INTO tasks (
+          title, project_id, completed, status, priority,
+          due_date, recurrence_id, occurrence_date, is_skipped, user_id
+        )
+        VALUES (?, ?, 0, 'To Do', ?, ?, ?, ?, 0, ?)
+      `, [
+        rec.title,
+        rec.projectId,
+        rec.priority || "Medium",
+        occDate,
+        rec.recurrenceId,
+        occDate,
+        userId,
+      ]));
+    }
+  }
+
+  if (statements.length > 0) {
+    await db.batch(statements);
+  }
+}
+
+async function syncTaskReminder(db, userId, taskId, dueDate, offsetMinutes, timeZone) {
+  if (offsetMinutes === null || !dueDate) {
+    await statement(
+      db,
+      "DELETE FROM task_reminders WHERE task_id = ? AND user_id = ?",
+      [taskId, userId],
+    ).run();
+    return;
+  }
+
+  const remindAt = computeRemindAtIso(dueDate, offsetMinutes, timeZone);
+  await statement(db, `
+    INSERT INTO task_reminders (user_id, task_id, offset_minutes, remind_at, status)
+    VALUES (?, ?, ?, ?, 'pending')
+    ON CONFLICT(task_id) DO UPDATE SET
+      offset_minutes = excluded.offset_minutes,
+      remind_at = excluded.remind_at,
+      status = CASE
+        WHEN task_reminders.remind_at != excluded.remind_at THEN 'pending'
+        ELSE task_reminders.status
+      END,
+      handled_at = CASE
+        WHEN task_reminders.remind_at != excluded.remind_at THEN NULL
+        ELSE task_reminders.handled_at
+      END,
+      updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  `, [userId, taskId, offsetMinutes, remindAt]).run();
+}
+
+async function listUserReminders(db, userId) {
+  const rows = await all(db, `
+    SELECT
+      r.id,
+      r.task_id AS taskId,
+      r.offset_minutes AS offsetMinutes,
+      r.remind_at AS remindAt,
+      r.status,
+      r.handled_at AS handledAt,
+      t.title AS taskTitle,
+      t.due_date AS dueDate,
+      p.name AS project
+    FROM task_reminders r
+    JOIN tasks t ON t.id = r.task_id
+    JOIN projects p ON p.id = t.project_id
+    WHERE r.user_id = ?
+      AND t.user_id = ?
+      AND t.deleted_at IS NULL
+      AND p.deleted_at IS NULL
+      AND t.completed = 0
+      AND t.is_skipped = 0
+    ORDER BY r.remind_at ASC, r.id ASC
+  `, userId, userId);
+
+  const nowIso = new Date().toISOString();
+  return rows.map((row) => ({
+    id: Number(row.id),
+    taskId: Number(row.taskId),
+    offsetMinutes: Number(row.offsetMinutes),
+    remindAt: row.remindAt,
+    status: row.status,
+    handledAt: row.handledAt || null,
+    taskTitle: row.taskTitle,
+    dueDate: row.dueDate || null,
+    project: row.project,
+    isOverdue: row.status === "pending" && row.remindAt < nowIso,
+    isUpcoming: row.status === "pending" && row.remindAt >= nowIso,
+  }));
 }
 
 function metaStatement(db, userId, key, value = "true") {
@@ -258,6 +552,8 @@ async function getConversationMessages(db, conversationId, userId) {
 }
 
 async function getWorkspace(db, userId) {
+  await materializeUserRecurrences(db, userId);
+
   const [
     projects,
     tasks,
@@ -266,33 +562,63 @@ async function getWorkspace(db, userId) {
     resources,
     savedSettings,
     conversations,
+    reminders,
+    attachments,
     initialized,
     count,
   ] = await Promise.all([
     all(db,
-      "SELECT id, name, category, priority, status FROM projects WHERE user_id = ? ORDER BY id",
+      "SELECT id, name, category, priority, status FROM projects WHERE user_id = ? AND deleted_at IS NULL ORDER BY id",
       userId),
     all(db, `
       SELECT tasks.id, tasks.title, projects.name AS project,
-             projects.id AS projectId, tasks.completed
+             projects.id AS projectId, tasks.completed,
+             tasks.status, tasks.priority, tasks.due_date AS dueDate,
+             tasks.recurrence_id AS recurrenceId,
+             tasks.occurrence_date AS occurrenceDate,
+             tasks.is_skipped AS isSkipped,
+             rec.id AS ownedRecurrenceId,
+             rec.frequency AS recurrenceFrequency,
+             rec.interval_count AS recurrenceInterval,
+             rec.start_date AS recurrenceStartDate,
+             rec.end_date AS recurrenceEndDate,
+             rec.status AS recurrenceStatus,
+             rem.id AS reminderId,
+             rem.offset_minutes AS reminderOffsetMinutes,
+             rem.remind_at AS remindAt,
+             rem.status AS reminderStatus
       FROM tasks
       JOIN projects ON projects.id = tasks.project_id
-      WHERE tasks.user_id = ? AND projects.user_id = ?
+      LEFT JOIN task_recurrences rec
+        ON rec.id = COALESCE(tasks.recurrence_id, (SELECT r2.id FROM task_recurrences r2 WHERE r2.template_task_id = tasks.id))
+        AND rec.user_id = tasks.user_id
+      LEFT JOIN task_reminders rem
+        ON rem.task_id = tasks.id AND rem.user_id = tasks.user_id
+      WHERE tasks.user_id = ? AND tasks.deleted_at IS NULL AND projects.user_id = ? AND projects.deleted_at IS NULL
       ORDER BY tasks.id
     `, userId, userId),
     all(db,
-      "SELECT id, title, category, date, color, content FROM notes WHERE user_id = ? ORDER BY id DESC",
+      "SELECT id, title, category, date, color, content FROM notes WHERE user_id = ? AND deleted_at IS NULL ORDER BY id DESC",
       userId),
     all(db,
-      "SELECT id, name, description, category FROM areas WHERE user_id = ? ORDER BY id",
+      "SELECT id, name, description, category FROM areas WHERE user_id = ? AND deleted_at IS NULL ORDER BY id",
       userId),
     all(db,
-      "SELECT id, title, url, category FROM resources WHERE user_id = ? ORDER BY id",
+      "SELECT id, title, url, category FROM resources WHERE user_id = ? AND deleted_at IS NULL ORDER BY id",
       userId),
     first(db,
-      "SELECT profile, theme FROM user_settings WHERE user_id = ?",
+      "SELECT profile, theme, timezone FROM user_settings WHERE user_id = ?",
       userId),
     listConversations(db, userId),
+    listUserReminders(db, userId),
+    all(db, `
+      SELECT id, entity_type AS entityType, entity_id AS entityId,
+             file_name AS fileName, content_type AS contentType,
+             size_bytes AS sizeBytes, created_at AS createdAt
+      FROM attachments
+      WHERE user_id = ?
+      ORDER BY id DESC
+    `, userId),
     first(db,
       "SELECT value FROM user_workspace_meta WHERE user_id = ? AND key = 'initial_import_complete'",
       userId),
@@ -315,11 +641,51 @@ async function getWorkspace(db, userId) {
 
   return {
     projects,
-    tasks: tasks.map((task) => ({ ...task, completed: Boolean(task.completed) })),
+    tasks: tasks.map((task) => ({
+      id: Number(task.id),
+      title: task.title,
+      project: task.project,
+      projectId: Number(task.projectId),
+      completed: Boolean(task.completed),
+      status: task.status || (task.completed ? "Done" : "To Do"),
+      priority: task.priority || "Medium",
+      dueDate: task.dueDate || null,
+      recurrenceId: task.recurrenceId ? Number(task.recurrenceId) : null,
+      occurrenceDate: task.occurrenceDate || null,
+      isSkipped: Boolean(task.isSkipped),
+      recurrence: task.ownedRecurrenceId
+        ? {
+            id: Number(task.ownedRecurrenceId),
+            frequency: task.recurrenceFrequency,
+            intervalCount: Number(task.recurrenceInterval || 1),
+            startDate: task.recurrenceStartDate,
+            endDate: task.recurrenceEndDate || null,
+            status: task.recurrenceStatus,
+          }
+        : null,
+      reminder: task.reminderId
+        ? {
+            id: Number(task.reminderId),
+            offsetMinutes: Number(task.reminderOffsetMinutes),
+            remindAt: task.remindAt,
+            status: task.reminderStatus,
+          }
+        : null,
+    })),
     notes,
     areas,
     resources,
-    settings: savedSettings || { profile: "User", theme: "dark" },
+    reminders,
+    attachments: attachments.map((item) => ({
+      id: Number(item.id),
+      entityType: item.entityType,
+      entityId: Number(item.entityId),
+      fileName: item.fileName,
+      contentType: item.contentType,
+      sizeBytes: Number(item.sizeBytes),
+      createdAt: item.createdAt,
+    })),
+    settings: savedSettings || { profile: "User", theme: "dark", timezone: "UTC" },
     conversations,
     activeConversationId,
     messages,
@@ -327,12 +693,701 @@ async function getWorkspace(db, userId) {
   };
 }
 
+function escapeLikePattern(value) {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
+function truncateSnippet(value, maxLength = 140) {
+  const text = String(value || "").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  if (text.length <= maxLength) return text;
+  return `${text.slice(0, maxLength - 1).trimEnd()}…`;
+}
+
+const RECYCLE_BIN_TYPES = new Set(["note", "project", "task", "area", "resource"]);
+
+async function listRecycleBin(db, userId) {
+  const [projects, tasks, notes, areas, resources] = await Promise.all([
+    all(db, `
+      SELECT id, name AS title, category, deleted_at AS deletedAt
+      FROM projects
+      WHERE user_id = ? AND deleted_at IS NOT NULL
+    `, userId),
+    all(db, `
+      SELECT tasks.id, tasks.title, projects.name AS category,
+             tasks.project_id AS projectId, tasks.deleted_at AS deletedAt
+      FROM tasks
+      LEFT JOIN projects ON projects.id = tasks.project_id
+      WHERE tasks.user_id = ? AND tasks.deleted_at IS NOT NULL
+    `, userId),
+    all(db, `
+      SELECT id, title, category, deleted_at AS deletedAt
+      FROM notes
+      WHERE user_id = ? AND deleted_at IS NOT NULL
+    `, userId),
+    all(db, `
+      SELECT id, name AS title, category, deleted_at AS deletedAt
+      FROM areas
+      WHERE user_id = ? AND deleted_at IS NOT NULL
+    `, userId),
+    all(db, `
+      SELECT id, title, category, deleted_at AS deletedAt
+      FROM resources
+      WHERE user_id = ? AND deleted_at IS NOT NULL
+    `, userId),
+  ]);
+
+  const combined = [
+    ...projects.map((item) => ({ ...item, id: Number(item.id), type: "project", module: "Projects" })),
+    ...tasks.map((item) => ({
+      id: Number(item.id),
+      title: item.title,
+      category: item.category || "Task",
+      projectId: Number(item.projectId),
+      deletedAt: item.deletedAt,
+      type: "task",
+      module: "Tasks",
+    })),
+    ...notes.map((item) => ({ ...item, id: Number(item.id), type: "note", module: "Notes" })),
+    ...areas.map((item) => ({ ...item, id: Number(item.id), type: "area", module: "Areas" })),
+    ...resources.map((item) => ({ ...item, id: Number(item.id), type: "resource", module: "Resources" })),
+  ];
+
+  combined.sort((a, b) => String(b.deletedAt).localeCompare(String(a.deletedAt)));
+  return combined;
+}
+
+function validateRecycleBinType(value) {
+  const type = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (!RECYCLE_BIN_TYPES.has(type)) {
+    throw new HttpError(400, "Item type must be note, project, task, area, or resource.");
+  }
+  return type;
+}
+
+const RECYCLE_TABLE_MAP = {
+  note: "notes",
+  project: "projects",
+  task: "tasks",
+  area: "areas",
+  resource: "resources",
+};
+
+async function restoreRecycleBinItem(db, userId, rawType, rawId) {
+  const type = validateRecycleBinType(rawType);
+  const id = recordId(rawId);
+  const table = RECYCLE_TABLE_MAP[type];
+
+  const existing = await first(
+    db,
+    `SELECT * FROM ${table} WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL`,
+    id, userId,
+  );
+  if (!existing) {
+    throw new HttpError(404, "Deleted item not found in Recycle Bin.");
+  }
+
+  if (type === "task") {
+    const parentProject = await first(
+      db,
+      "SELECT id, name, deleted_at AS deletedAt FROM projects WHERE id = ? AND user_id = ?",
+      existing.project_id, userId,
+    );
+    if (!parentProject || parentProject.deletedAt) {
+      throw new HttpError(
+        400,
+        `Restore the parent project "${parentProject?.name || ""}" before restoring this task.`,
+      );
+    }
+    await statement(
+      db,
+      "UPDATE tasks SET deleted_at = NULL WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL",
+      [id, userId],
+    ).run();
+    return { restored: true, type, id };
+  }
+
+  if (type === "project") {
+    await db.batch([
+      statement(
+        db,
+        "UPDATE projects SET deleted_at = NULL WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL",
+        [id, userId],
+      ),
+      statement(
+        db,
+        "UPDATE tasks SET deleted_at = NULL WHERE project_id = ? AND user_id = ? AND deleted_at = ?",
+        [id, userId, existing.deleted_at],
+      ),
+    ]);
+    return { restored: true, type, id };
+  }
+
+  await statement(
+    db,
+    `UPDATE ${table} SET deleted_at = NULL WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL`,
+    [id, userId],
+  ).run();
+  return { restored: true, type, id };
+}
+
+async function permanentlyDeleteRecycleBinItem(db, userId, rawType, rawId) {
+  const type = validateRecycleBinType(rawType);
+  const id = recordId(rawId);
+  const table = RECYCLE_TABLE_MAP[type];
+
+  const result = await statement(
+    db,
+    `DELETE FROM ${table} WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL`,
+    [id, userId],
+  ).run();
+
+  if (Number(result.meta.changes) === 0) {
+    throw new HttpError(404, "Deleted item not found in Recycle Bin.");
+  }
+}
+
+const ATTACHMENT_TABLE_MAP = {
+  note: "notes",
+  project: "projects",
+  task: "tasks",
+};
+
+function requireAttachmentBucket(env) {
+  if (!env?.ATTACHMENTS) {
+    throw new HttpError(
+      503,
+      "File storage (R2 ATTACHMENTS binding) is not configured.",
+    );
+  }
+  return env.ATTACHMENTS;
+}
+
+async function verifyAttachmentEntityOwnership(db, userId, rawType, rawId) {
+  const entityType = typeof rawType === "string" ? rawType.trim().toLowerCase() : "";
+  if (!ATTACHMENT_ENTITY_TYPES.has(entityType)) {
+    throw new HttpError(400, "Attachments are only supported for notes, projects, and tasks.");
+  }
+  const entityId = recordId(rawId);
+  const table = ATTACHMENT_TABLE_MAP[entityType];
+  const row = await first(
+    db,
+    `SELECT id FROM ${table} WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
+    entityId, userId,
+  );
+  if (!row) {
+    throw new HttpError(404, "Target item not found.");
+  }
+  return { entityType, entityId };
+}
+
+async function uploadAttachment(request, db, env, userId) {
+  const bucket = requireAttachmentBucket(env);
+  const maxBytes = resolveMaxAttachmentBytes(env);
+
+  let formData;
+  try {
+    formData = await request.formData();
+  } catch {
+    throw new HttpError(400, "Attachment upload must use multipart/form-data.");
+  }
+
+  const { entityType, entityId } = await verifyAttachmentEntityOwnership(
+    db,
+    userId,
+    formData.get("entityType"),
+    formData.get("entityId"),
+  );
+
+  const file = formData.get("file");
+  if (!file || typeof file.arrayBuffer !== "function") {
+    throw new HttpError(400, "Select a file to upload.");
+  }
+
+  const contentType = String(file.type || "").split(";")[0].trim().toLowerCase();
+  if (!ALLOWED_ATTACHMENT_TYPES[contentType]) {
+    throw new HttpError(400, "Only PDF, PNG, JPEG, WEBP, and GIF files are supported.");
+  }
+
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  if (bytes.byteLength === 0) {
+    throw new HttpError(400, "Uploaded file cannot be empty.");
+  }
+  if (bytes.byteLength > maxBytes) {
+    throw new HttpError(
+      413,
+      `File exceeds maximum allowed size of ${Math.round(maxBytes / (1024 * 1024))} MB.`,
+    );
+  }
+  if (!matchesMagicBytes(bytes, contentType)) {
+    throw new HttpError(400, "File content does not match the declared file type.");
+  }
+
+  const fileName = sanitizeFileName(file.name);
+  const storageKey = buildStorageKey(userId, entityType, entityId, contentType);
+
+  await bucket.put(storageKey, bytes, {
+    httpMetadata: { contentType },
+  });
+
+  try {
+    const result = await statement(db, `
+      INSERT INTO attachments (user_id, entity_type, entity_id, file_name, content_type, size_bytes, storage_key)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `, [userId, entityType, entityId, fileName, contentType, bytes.byteLength, storageKey]).run();
+
+    const saved = await first(db, `
+      SELECT id, entity_type AS entityType, entity_id AS entityId,
+             file_name AS fileName, content_type AS contentType,
+             size_bytes AS sizeBytes, created_at AS createdAt
+      FROM attachments
+      WHERE id = ? AND user_id = ?
+    `, Number(result.meta.last_row_id), userId);
+
+    return {
+      ...saved,
+      id: Number(saved.id),
+      entityId: Number(saved.entityId),
+      sizeBytes: Number(saved.sizeBytes),
+    };
+  } catch (error) {
+    await bucket.delete(storageKey).catch(() => {});
+    throw error;
+  }
+}
+
+async function listAttachments(db, userId, searchParams) {
+  const rawType = searchParams.get("entityType");
+  const rawId = searchParams.get("entityId");
+  if (rawType || rawId) {
+    const { entityType, entityId } = await verifyAttachmentEntityOwnership(
+      db,
+      userId,
+      rawType,
+      rawId,
+    );
+    const rows = await all(db, `
+      SELECT id, entity_type AS entityType, entity_id AS entityId,
+             file_name AS fileName, content_type AS contentType,
+             size_bytes AS sizeBytes, created_at AS createdAt
+      FROM attachments
+      WHERE user_id = ? AND entity_type = ? AND entity_id = ?
+      ORDER BY id DESC
+    `, userId, entityType, entityId);
+    return rows.map((row) => ({
+      ...row,
+      id: Number(row.id),
+      entityId: Number(row.entityId),
+      sizeBytes: Number(row.sizeBytes),
+    }));
+  }
+
+  const rows = await all(db, `
+    SELECT id, entity_type AS entityType, entity_id AS entityId,
+           file_name AS fileName, content_type AS contentType,
+           size_bytes AS sizeBytes, created_at AS createdAt
+    FROM attachments
+    WHERE user_id = ?
+    ORDER BY id DESC
+  `, userId);
+  return rows.map((row) => ({
+    ...row,
+    id: Number(row.id),
+    entityId: Number(row.entityId),
+    sizeBytes: Number(row.sizeBytes),
+  }));
+}
+
+async function serveAttachmentContent(request, db, env, userId, rawId) {
+  const bucket = requireAttachmentBucket(env);
+  const id = recordId(rawId);
+
+  const row = await first(db, `
+    SELECT id, file_name AS fileName, content_type AS contentType, storage_key AS storageKey
+    FROM attachments
+    WHERE id = ? AND user_id = ?
+  `, id, userId);
+
+  if (!row) {
+    throw new HttpError(404, "Attachment not found.");
+  }
+
+  const object = await bucket.get(row.storageKey);
+  if (!object) {
+    throw new HttpError(404, "Attachment file is missing from storage.");
+  }
+
+  const url = new URL(request.url);
+  const disposition = url.searchParams.get("disposition") === "attachment"
+    ? "attachment"
+    : "inline";
+  const safeName = sanitizeFileName(row.fileName).replace(/"/g, "'");
+
+  const headers = new Headers();
+  headers.set("Content-Type", row.contentType);
+  headers.set("Content-Disposition", `${disposition}; filename="${safeName}"`);
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  headers.set("Cache-Control", "private, no-store");
+
+  return new Response(object.body, { status: 200, headers });
+}
+
+async function deleteAttachment(db, env, userId, rawId) {
+  const bucket = requireAttachmentBucket(env);
+  const id = recordId(rawId);
+
+  const row = await first(db, `
+    SELECT id, storage_key AS storageKey
+    FROM attachments
+    WHERE id = ? AND user_id = ?
+  `, id, userId);
+  if (!row) {
+    throw new HttpError(404, "Attachment not found.");
+  }
+
+  await bucket.delete(row.storageKey);
+  await statement(
+    db,
+    "DELETE FROM attachments WHERE id = ? AND user_id = ?",
+    [id, userId],
+  ).run();
+}
+
+async function emptyRecycleBin(db, userId) {
+  await db.batch([
+    statement(db, "DELETE FROM tasks WHERE user_id = ? AND deleted_at IS NOT NULL", [userId]),
+    statement(db, "DELETE FROM projects WHERE user_id = ? AND deleted_at IS NOT NULL", [userId]),
+    statement(db, "DELETE FROM notes WHERE user_id = ? AND deleted_at IS NOT NULL", [userId]),
+    statement(db, "DELETE FROM areas WHERE user_id = ? AND deleted_at IS NOT NULL", [userId]),
+    statement(db, "DELETE FROM resources WHERE user_id = ? AND deleted_at IS NOT NULL", [userId]),
+  ]);
+}
+
+async function searchWorkspace(db, userId, rawQuery) {
+  if (rawQuery === null || rawQuery === undefined) {
+    return {
+      query: "",
+      results: { notes: [], projects: [], tasks: [], areas: [], resources: [] },
+      totalCount: 0,
+    };
+  }
+  if (typeof rawQuery !== "string") {
+    throw new HttpError(400, "Search query must be a string.");
+  }
+
+  const query = rawQuery.trim();
+  if (!query) {
+    return {
+      query: "",
+      results: { notes: [], projects: [], tasks: [], areas: [], resources: [] },
+      totalCount: 0,
+    };
+  }
+  if (query.length > MAX_SEARCH_QUERY_LENGTH) {
+    throw new HttpError(400, `Search query must be at most ${MAX_SEARCH_QUERY_LENGTH} characters.`);
+  }
+
+  const pattern = `%${escapeLikePattern(query.toLowerCase())}%`;
+
+  const [notes, projects, tasks, areas, resources] = await Promise.all([
+    all(db, `
+      SELECT id, title, category, date, color, content
+      FROM notes
+      WHERE user_id = ? AND deleted_at IS NULL
+        AND (
+          LOWER(title) LIKE ? ESCAPE '\\'
+          OR LOWER(content) LIKE ? ESCAPE '\\'
+          OR LOWER(category) LIKE ? ESCAPE '\\'
+        )
+      ORDER BY CASE WHEN LOWER(title) LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END, id DESC
+      LIMIT ?
+    `, userId, pattern, pattern, pattern, pattern, SEARCH_CATEGORY_LIMIT),
+    all(db, `
+      SELECT id, name, category, priority, status
+      FROM projects
+      WHERE user_id = ? AND deleted_at IS NULL
+        AND (
+          LOWER(name) LIKE ? ESCAPE '\\'
+          OR LOWER(category) LIKE ? ESCAPE '\\'
+          OR LOWER(priority) LIKE ? ESCAPE '\\'
+          OR LOWER(status) LIKE ? ESCAPE '\\'
+        )
+      ORDER BY CASE WHEN LOWER(name) LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END, id DESC
+      LIMIT ?
+    `, userId, pattern, pattern, pattern, pattern, pattern, SEARCH_CATEGORY_LIMIT),
+    all(db, `
+      SELECT tasks.id, tasks.title, projects.name AS project,
+             projects.id AS projectId, tasks.completed,
+             tasks.status, tasks.priority, tasks.due_date AS dueDate
+      FROM tasks
+      JOIN projects ON projects.id = tasks.project_id
+      WHERE tasks.user_id = ? AND tasks.deleted_at IS NULL AND projects.user_id = ? AND projects.deleted_at IS NULL
+        AND (
+          LOWER(tasks.title) LIKE ? ESCAPE '\\'
+          OR LOWER(projects.name) LIKE ? ESCAPE '\\'
+        )
+      ORDER BY CASE WHEN LOWER(tasks.title) LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END, tasks.id DESC
+      LIMIT ?
+    `, userId, userId, pattern, pattern, pattern, SEARCH_CATEGORY_LIMIT),
+    all(db, `
+      SELECT id, name, description, category
+      FROM areas
+      WHERE user_id = ? AND deleted_at IS NULL
+        AND (
+          LOWER(name) LIKE ? ESCAPE '\\'
+          OR LOWER(description) LIKE ? ESCAPE '\\'
+          OR LOWER(category) LIKE ? ESCAPE '\\'
+        )
+      ORDER BY CASE WHEN LOWER(name) LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END, id DESC
+      LIMIT ?
+    `, userId, pattern, pattern, pattern, pattern, SEARCH_CATEGORY_LIMIT),
+    all(db, `
+      SELECT id, title, url, category
+      FROM resources
+      WHERE user_id = ? AND deleted_at IS NULL
+        AND (
+          LOWER(title) LIKE ? ESCAPE '\\'
+          OR LOWER(url) LIKE ? ESCAPE '\\'
+          OR LOWER(category) LIKE ? ESCAPE '\\'
+        )
+      ORDER BY CASE WHEN LOWER(title) LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END, id DESC
+      LIMIT ?
+    `, userId, pattern, pattern, pattern, pattern, SEARCH_CATEGORY_LIMIT),
+  ]);
+
+  const formattedNotes = notes.map((note) => ({
+    id: Number(note.id),
+    title: note.title,
+    category: note.category,
+    date: note.date,
+    color: note.color,
+    snippet: truncateSnippet(note.content),
+  }));
+  const formattedProjects = projects.map((project) => ({
+    id: Number(project.id),
+    name: project.name,
+    category: project.category,
+    priority: project.priority,
+    status: project.status,
+  }));
+  const formattedTasks = tasks.map((task) => ({
+    id: Number(task.id),
+    title: task.title,
+    project: task.project,
+    projectId: Number(task.projectId),
+    completed: Boolean(task.completed),
+    status: task.status || (task.completed ? "Done" : "To Do"),
+    priority: task.priority || "Medium",
+    dueDate: task.dueDate || null,
+  }));
+  const formattedAreas = areas.map((area) => ({
+    id: Number(area.id),
+    name: area.name,
+    description: truncateSnippet(area.description),
+    category: area.category,
+  }));
+  const formattedResources = resources.map((resource) => ({
+    id: Number(resource.id),
+    title: resource.title,
+    url: resource.url,
+    category: resource.category,
+  }));
+
+  return {
+    query,
+    results: {
+      notes: formattedNotes,
+      projects: formattedProjects,
+      tasks: formattedTasks,
+      areas: formattedAreas,
+      resources: formattedResources,
+    },
+    totalCount:
+      formattedNotes.length +
+      formattedProjects.length +
+      formattedTasks.length +
+      formattedAreas.length +
+      formattedResources.length,
+  };
+}
+
+function shiftIsoDate(isoDate, deltaDays) {
+  const [year, month, day] = isoDate.split("-").map(Number);
+  const shifted = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  return shifted.toISOString().slice(0, 10);
+}
+
+function enumerateIsoDays(startIso, endIso, maxDays = 31) {
+  const days = [];
+  let cursor = startIso;
+  while (cursor <= endIso && days.length < maxDays) {
+    days.push(cursor);
+    cursor = shiftIsoDate(cursor, 1);
+  }
+  return days;
+}
+
+async function getAnalytics(db, userId, searchParams) {
+  const today = optionalDueDate(searchParams.get("today")) || new Date().toISOString().slice(0, 10);
+  const fromDate = optionalDueDate(searchParams.get("from"));
+  const toDate = optionalDueDate(searchParams.get("to"));
+  const rawPeriod = searchParams.get("period");
+  const period = rawPeriod === null || rawPeriod === "" ? "weekly" : rawPeriod.trim().toLowerCase();
+
+  if (!["weekly", "monthly"].includes(period)) {
+    throw new HttpError(400, "Period must be weekly or monthly.");
+  }
+  if (fromDate && toDate && fromDate > toDate) {
+    throw new HttpError(400, "Start date must be on or before end date.");
+  }
+
+  const taskDateClauses = [];
+  const taskDateParams = [];
+  if (fromDate) {
+    taskDateClauses.push("substr(tasks.created_at, 1, 10) >= ?");
+    taskDateParams.push(fromDate);
+  }
+  if (toDate) {
+    taskDateClauses.push("substr(tasks.created_at, 1, 10) <= ?");
+    taskDateParams.push(toDate);
+  }
+  const taskDateWhere = taskDateClauses.length ? ` AND ${taskDateClauses.join(" AND ")}` : "";
+
+  const weekStart = shiftIsoDate(today, -6);
+  const monthStart = shiftIsoDate(today, -29);
+
+  const [summaryRow, periodRow, projectRows, createdRows, completedRows] = await Promise.all([
+    first(db, `
+      SELECT
+        COUNT(*) AS totalTasks,
+        COALESCE(SUM(CASE WHEN tasks.completed = 1 THEN 1 ELSE 0 END), 0) AS completedTasks,
+        COALESCE(SUM(CASE WHEN tasks.completed = 0 THEN 1 ELSE 0 END), 0) AS pendingTasks,
+        COALESCE(SUM(CASE WHEN tasks.completed = 0 AND tasks.due_date IS NOT NULL AND tasks.due_date < ? THEN 1 ELSE 0 END), 0) AS overdueTasks
+      FROM tasks
+      WHERE tasks.user_id = ? AND tasks.deleted_at IS NULL${taskDateWhere}
+    `, today, userId, ...taskDateParams),
+    first(db, `
+      SELECT
+        COALESCE(SUM(CASE WHEN substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ? THEN 1 ELSE 0 END), 0) AS weeklyCreated,
+        COALESCE(SUM(CASE WHEN completed = 1 AND substr(updated_at, 1, 10) >= ? AND substr(updated_at, 1, 10) <= ? THEN 1 ELSE 0 END), 0) AS weeklyCompleted,
+        COALESCE(SUM(CASE WHEN substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ? THEN 1 ELSE 0 END), 0) AS monthlyCreated,
+        COALESCE(SUM(CASE WHEN completed = 1 AND substr(updated_at, 1, 10) >= ? AND substr(updated_at, 1, 10) <= ? THEN 1 ELSE 0 END), 0) AS monthlyCompleted
+      FROM tasks
+      WHERE user_id = ? AND deleted_at IS NULL
+    `, weekStart, today, weekStart, today, monthStart, today, monthStart, today, userId),
+    all(db, `
+      SELECT
+        projects.id,
+        projects.name,
+        projects.category,
+        projects.priority,
+        COUNT(tasks.id) AS totalTasks,
+        COALESCE(SUM(CASE WHEN tasks.completed = 1 THEN 1 ELSE 0 END), 0) AS completedTasks,
+        COALESCE(SUM(CASE WHEN tasks.completed = 0 THEN 1 ELSE 0 END), 0) AS pendingTasks,
+        COALESCE(SUM(CASE WHEN tasks.completed = 0 AND tasks.due_date IS NOT NULL AND tasks.due_date < ? THEN 1 ELSE 0 END), 0) AS overdueTasks
+      FROM projects
+      LEFT JOIN tasks
+        ON tasks.project_id = projects.id
+        AND tasks.user_id = projects.user_id
+        AND tasks.deleted_at IS NULL${taskDateWhere}
+      WHERE projects.user_id = ? AND projects.deleted_at IS NULL
+      GROUP BY projects.id
+      ORDER BY projects.id ASC
+    `, today, ...taskDateParams, userId),
+    all(db, `
+      SELECT substr(tasks.created_at, 1, 10) AS day, COUNT(*) AS count
+      FROM tasks
+      WHERE tasks.user_id = ? AND tasks.deleted_at IS NULL${taskDateWhere}
+      GROUP BY day
+      ORDER BY day ASC
+    `, userId, ...taskDateParams),
+    all(db, `
+      SELECT substr(tasks.updated_at, 1, 10) AS day, COUNT(*) AS count
+      FROM tasks
+      WHERE tasks.user_id = ? AND tasks.deleted_at IS NULL AND tasks.completed = 1${taskDateWhere}
+      GROUP BY day
+      ORDER BY day ASC
+    `, userId, ...taskDateParams),
+  ]);
+
+  const totalTasks = Number(summaryRow?.totalTasks || 0);
+  const completedTasks = Number(summaryRow?.completedTasks || 0);
+  const pendingTasks = Number(summaryRow?.pendingTasks || 0);
+  const overdueTasks = Number(summaryRow?.overdueTasks || 0);
+  const completionRate = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
+
+  const projectProgress = projectRows.map((row) => {
+    const total = Number(row.totalTasks || 0);
+    const completed = Number(row.completedTasks || 0);
+    return {
+      id: Number(row.id),
+      name: row.name,
+      category: row.category,
+      priority: row.priority,
+      totalTasks: total,
+      completedTasks: completed,
+      pendingTasks: Number(row.pendingTasks || 0),
+      overdueTasks: Number(row.overdueTasks || 0),
+      progressPercent: total > 0 ? Math.round((completed / total) * 100) : 0,
+    };
+  });
+
+  const createdMap = new Map(createdRows.map((row) => [row.day, Number(row.count || 0)]));
+  const completedMap = new Map(completedRows.map((row) => [row.day, Number(row.count || 0)]));
+
+  const windowEnd = toDate || today;
+  const defaultSpan = period === "monthly" ? 29 : 6;
+  const windowStart = fromDate && fromDate > shiftIsoDate(windowEnd, -30)
+    ? fromDate
+    : shiftIsoDate(windowEnd, -defaultSpan);
+
+  const trends = enumerateIsoDays(windowStart, windowEnd, 31).map((day) => ({
+    date: day,
+    created: createdMap.get(day) || 0,
+    completed: completedMap.get(day) || 0,
+  }));
+
+  return {
+    filters: {
+      from: fromDate,
+      to: toDate,
+      period,
+      today,
+    },
+    summary: {
+      totalTasks,
+      completedTasks,
+      pendingTasks,
+      overdueTasks,
+      completionRate,
+    },
+    periodSummaries: {
+      weekly: {
+        startDate: weekStart,
+        endDate: today,
+        created: Number(periodRow?.weeklyCreated || 0),
+        completed: Number(periodRow?.weeklyCompleted || 0),
+      },
+      monthly: {
+        startDate: monthStart,
+        endDate: today,
+        created: Number(periodRow?.monthlyCreated || 0),
+        completed: Number(periodRow?.monthlyCompleted || 0),
+      },
+    },
+    projectProgress,
+    trends,
+  };
+}
+
 async function saveSettings(db, input, userId) {
   const current = await first(
     db,
-    "SELECT profile, theme FROM user_settings WHERE user_id = ?",
+    "SELECT profile, theme, timezone FROM user_settings WHERE user_id = ?",
     userId,
-  ) || { profile: "User", theme: "dark" };
+  ) || { profile: "User", theme: "dark", timezone: "UTC" };
 
   const profile = input.profile === undefined
     ? current.profile
@@ -340,24 +1395,52 @@ async function saveSettings(db, input, userId) {
   const theme = input.theme === undefined
     ? current.theme
     : requiredText(input.theme, "Theme", { max: 10 });
+  const timezone = input.timezone === undefined
+    ? (current.timezone || "UTC")
+    : requiredText(input.timezone, "Timezone", { min: 1, max: 80 });
 
   if (!["dark", "light"].includes(theme)) {
     throw new HttpError(400, "Theme must be either dark or light.");
   }
+  if (!isValidTimeZone(timezone)) {
+    throw new HttpError(400, "Select a valid IANA timezone.");
+  }
 
   await db.batch([
     statement(db, `
-      INSERT INTO user_settings (user_id, profile, theme)
-      VALUES (?, ?, ?)
+      INSERT INTO user_settings (user_id, profile, theme, timezone)
+      VALUES (?, ?, ?, ?)
       ON CONFLICT(user_id) DO UPDATE SET
         profile = excluded.profile,
         theme = excluded.theme,
+        timezone = excluded.timezone,
         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    `, [userId, profile, theme]),
+    `, [userId, profile, theme, timezone]),
     metaStatement(db, userId, "initial_import_complete"),
   ]);
 
-  return { profile, theme };
+  if (timezone !== current.timezone) {
+    const pendingReminders = await all(db, `
+      SELECT r.id, r.offset_minutes AS offsetMinutes, t.due_date AS dueDate
+      FROM task_reminders r
+      JOIN tasks t ON t.id = r.task_id
+      WHERE r.user_id = ? AND r.status = 'pending' AND t.due_date IS NOT NULL
+    `, userId);
+
+    if (pendingReminders.length > 0) {
+      await db.batch(
+        pendingReminders.map((rem) =>
+          statement(db, `
+            UPDATE task_reminders
+            SET remind_at = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ? AND user_id = ?
+          `, [computeRemindAtIso(rem.dueDate, Number(rem.offsetMinutes), timezone), rem.id, userId]),
+        ),
+      );
+    }
+  }
+
+  return { profile, theme, timezone };
 }
 
 function requireArray(value, label) {
@@ -584,8 +1667,8 @@ async function buildImportStatements(
     statements.push(insertStatement(
       db,
       "tasks",
-      ["id", "title", "project_id", "completed"],
-      [id, task.title, task.projectId, task.completed],
+      ["id", "title", "project_id", "completed", "status", "priority", "due_date"],
+      [id, task.title, task.projectId, task.completed, task.status, task.priority, task.dueDate],
       userId,
       gateToken,
     ));
@@ -835,19 +1918,111 @@ async function importWorkspace(db, input, userId) {
 async function projectById(db, id, userId) {
   return first(db, `
     SELECT id, name, category, priority, status
-    FROM projects WHERE id = ? AND user_id = ?
+    FROM projects WHERE id = ? AND user_id = ? AND deleted_at IS NULL
   `, id, userId);
 }
 
 async function taskById(db, id, userId) {
   const task = await first(db, `
     SELECT tasks.id, tasks.title, projects.name AS project,
-           projects.id AS projectId, tasks.completed
+           projects.id AS projectId, tasks.completed,
+           tasks.status, tasks.priority, tasks.due_date AS dueDate,
+           tasks.recurrence_id AS recurrenceId,
+           tasks.occurrence_date AS occurrenceDate,
+           tasks.is_skipped AS isSkipped,
+           rec.id AS ownedRecurrenceId,
+           rec.frequency AS recurrenceFrequency,
+           rec.interval_count AS recurrenceInterval,
+           rec.start_date AS recurrenceStartDate,
+           rec.end_date AS recurrenceEndDate,
+           rec.status AS recurrenceStatus,
+           rem.id AS reminderId,
+           rem.offset_minutes AS reminderOffsetMinutes,
+           rem.remind_at AS remindAt,
+           rem.status AS reminderStatus
     FROM tasks
     JOIN projects ON projects.id = tasks.project_id
-    WHERE tasks.id = ? AND tasks.user_id = ? AND projects.user_id = ?
+    LEFT JOIN task_recurrences rec
+      ON rec.id = COALESCE(tasks.recurrence_id, (SELECT r2.id FROM task_recurrences r2 WHERE r2.template_task_id = tasks.id))
+      AND rec.user_id = tasks.user_id
+    LEFT JOIN task_reminders rem
+      ON rem.task_id = tasks.id AND rem.user_id = tasks.user_id
+    WHERE tasks.id = ? AND tasks.user_id = ? AND tasks.deleted_at IS NULL AND projects.user_id = ? AND projects.deleted_at IS NULL
   `, id, userId, userId);
-  return task ? { ...task, completed: Boolean(task.completed) } : undefined;
+  return task
+    ? {
+        id: Number(task.id),
+        title: task.title,
+        project: task.project,
+        projectId: Number(task.projectId),
+        completed: Boolean(task.completed),
+        status: task.status || (task.completed ? "Done" : "To Do"),
+        priority: task.priority || "Medium",
+        dueDate: task.dueDate || null,
+        recurrenceId: task.recurrenceId ? Number(task.recurrenceId) : null,
+        occurrenceDate: task.occurrenceDate || null,
+        isSkipped: Boolean(task.isSkipped),
+        recurrence: task.ownedRecurrenceId
+          ? {
+              id: Number(task.ownedRecurrenceId),
+              frequency: task.recurrenceFrequency,
+              intervalCount: Number(task.recurrenceInterval || 1),
+              startDate: task.recurrenceStartDate,
+              endDate: task.recurrenceEndDate || null,
+              status: task.recurrenceStatus,
+            }
+          : null,
+        reminder: task.reminderId
+          ? {
+              id: Number(task.reminderId),
+              offsetMinutes: Number(task.reminderOffsetMinutes),
+              remindAt: task.remindAt,
+              status: task.reminderStatus,
+            }
+          : null,
+      }
+    : undefined;
+}
+
+async function upsertTaskRecurrence(db, userId, taskId, recurrenceInput, fallbackStartDate) {
+  const rec = validateRecurrenceInput(recurrenceInput, fallbackStartDate);
+  const existing = await first(
+    db,
+    "SELECT id FROM task_recurrences WHERE template_task_id = ? AND user_id = ?",
+    taskId, userId,
+  );
+
+  let recurrenceId;
+  if (existing) {
+    recurrenceId = Number(existing.id);
+    await statement(db, `
+      UPDATE task_recurrences
+      SET frequency = ?, interval_count = ?, start_date = ?, end_date = ?, status = ?,
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE id = ? AND user_id = ?
+    `, [rec.frequency, rec.intervalCount, rec.startDate, rec.endDate, rec.status, recurrenceId, userId]).run();
+  } else {
+    const inserted = await statement(db, `
+      INSERT INTO task_recurrences (user_id, template_task_id, frequency, interval_count, start_date, end_date, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `, [userId, taskId, rec.frequency, rec.intervalCount, rec.startDate, rec.endDate, rec.status]).run();
+    recurrenceId = Number(inserted.meta.last_row_id);
+  }
+
+  // Link the template task to its first occurrence_date if not already linked.
+  await statement(db, `
+    UPDATE tasks
+    SET recurrence_id = COALESCE(recurrence_id, ?),
+        occurrence_date = COALESCE(occurrence_date, ?),
+        due_date = COALESCE(due_date, ?)
+    WHERE id = ? AND user_id = ?
+  `, [recurrenceId, rec.startDate, rec.startDate, taskId, userId]).run();
+
+  if (rec.status === "active") {
+    await materializeUserRecurrences(db, userId);
+  }
+
+  return recurrenceId;
 }
 
 async function findConversationForChat(
@@ -1341,6 +2516,136 @@ async function handleApiRequest(request, env, options = {}) {
     ));
   }
 
+  if (path === "/api/search") {
+    if (method !== "GET") return methodNotAllowed(["GET"]);
+    return jsonResponse(await searchWorkspace(db, userId, url.searchParams.get("q")));
+  }
+
+  if (path === "/api/analytics") {
+    if (method !== "GET") return methodNotAllowed(["GET"]);
+    return jsonResponse(await getAnalytics(db, userId, url.searchParams));
+  }
+
+  if (path === "/api/projects/plan") {
+    if (method !== "POST") return methodNotAllowed(["POST"]);
+    const body = (await readBody(request)) || {};
+    const idea = requiredText(body.idea, "Project idea", { min: 5, max: 2000 });
+    const projectName = optionalText(body.projectName, "Project name", 120);
+    const description = optionalText(body.description, "Description", 1000);
+    const duration = optionalText(body.duration, "Expected duration", 120);
+    const preferredPriority = optionalText(body.preferredPriority, "Preferred priority", 20);
+    const constraints = optionalText(body.constraints, "Constraints", 500);
+    const today = optionalDueDate(body.today) || new Date().toISOString().slice(0, 10);
+    const hasTimeframeInfo = Boolean(duration || constraints);
+
+    const generatePlan = options.generateProjectPlan ||
+      createGeminiProjectPlanner(env, options.fetchImpl);
+
+    try {
+      const rawPlan = await generatePlan({
+        idea,
+        projectName,
+        description,
+        duration,
+        preferredPriority,
+        constraints,
+        today,
+      });
+      const plan = parseProjectPlanResponse(rawPlan, { hasTimeframeInfo });
+      return jsonResponse({ plan, hasTimeframeInfo });
+    } catch (error) {
+      const status = [429, 503, 504].includes(error?.status) ? error.status : 503;
+      const publicMessage = error?.isQAssistError || error?.status === 503
+        ? error.message
+        : "AI Project Planner is temporarily unavailable. Please try again shortly.";
+      return jsonResponse({ error: publicMessage }, status);
+    }
+  }
+
+  if (path === "/api/projects/plan/commit") {
+    if (method !== "POST") return methodNotAllowed(["POST"]);
+    const body = (await readBody(request)) || {};
+    const project = validateProject({
+      name: body.projectName ?? body.name,
+      category: body.category || "Work",
+      priority: body.priority || "Medium",
+    });
+
+    const rawTasks = requireArray(body.tasks, "Tasks");
+    if (rawTasks.length === 0 || rawTasks.length > 40) {
+      throw new HttpError(400, "Select between 1 and 40 tasks to save with the project.");
+    }
+
+    const existingDuplicate = await first(
+      db,
+      "SELECT id FROM projects WHERE user_id = ? AND deleted_at IS NULL AND LOWER(name) = LOWER(?)",
+      userId,
+      project.name,
+    );
+    if (existingDuplicate) {
+      throw new HttpError(409, "A project with this name already exists.");
+    }
+
+    const seenTitles = new Set();
+    const validatedTasks = [];
+    for (const item of rawTasks) {
+      const title = requiredText(item?.title, "Task title", { min: 2, max: 240 });
+      const titleKey = title.toLowerCase();
+      if (seenTitles.has(titleKey)) continue;
+      seenTitles.add(titleKey);
+
+      validatedTasks.push({
+        title,
+        priority: validateTaskPriority(item?.priority),
+        dueDate: optionalDueDate(item?.dueDate),
+      });
+    }
+
+    if (validatedTasks.length === 0) {
+      throw new HttpError(400, "Select at least one valid task to save.");
+    }
+
+    const newProjectId = await nextId(db, "projects");
+    const statements = [
+      statement(db, `
+        INSERT INTO projects (id, name, category, priority, status, user_id)
+        VALUES (?, ?, ?, ?, 'Not Started', ?)
+      `, [newProjectId, project.name, project.category, project.priority, userId]),
+      ...validatedTasks.map((t) =>
+        statement(db, `
+          INSERT INTO tasks (title, project_id, completed, status, priority, due_date, user_id)
+          VALUES (?, ?, 0, 'To Do', ?, ?, ?)
+        `, [t.title, newProjectId, t.priority, t.dueDate, userId]),
+      ),
+      metaStatement(db, userId, "initial_import_complete"),
+    ];
+
+    await db.batch(statements);
+
+    const savedProject = await projectById(db, newProjectId, userId);
+    const savedTasks = await all(db, `
+      SELECT tasks.id, tasks.title, projects.name AS project,
+             projects.id AS projectId, tasks.completed,
+             tasks.status, tasks.priority, tasks.due_date AS dueDate
+      FROM tasks
+      JOIN projects ON projects.id = tasks.project_id
+      WHERE tasks.project_id = ? AND tasks.user_id = ? AND tasks.deleted_at IS NULL
+      ORDER BY tasks.id ASC
+    `, newProjectId, userId);
+
+    return jsonResponse(
+      {
+        project: savedProject,
+        tasks: savedTasks.map((t) => ({
+          ...t,
+          completed: Boolean(t.completed),
+          dueDate: t.dueDate || null,
+        })),
+      },
+      201,
+    );
+  }
+
   if (path === "/api/projects") {
     if (method === "GET") {
       return jsonResponse((await getWorkspace(db, userId)).projects);
@@ -1386,8 +2691,14 @@ async function handleApiRequest(request, env, options = {}) {
     }
     if (method === "DELETE") {
       const id = recordId(match[1]);
+      const deletedAt = new Date().toISOString();
       const results = await db.batch([
-        statement(db, "DELETE FROM projects WHERE id = ? AND user_id = ?", [id, userId]),
+        statement(db,
+          "UPDATE projects SET deleted_at = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
+          [deletedAt, id, userId]),
+        statement(db,
+          "UPDATE tasks SET deleted_at = ? WHERE project_id = ? AND user_id = ? AND deleted_at IS NULL",
+          [deletedAt, id, userId]),
         metaStatement(db, userId, "initial_import_complete"),
       ]);
       if (Number(results[0].meta.changes) === 0) {
@@ -1400,25 +2711,53 @@ async function handleApiRequest(request, env, options = {}) {
 
   if (path === "/api/tasks") {
     if (method === "GET") {
-      return jsonResponse((await getWorkspace(db, userId)).tasks);
+      const fromDate = optionalDueDate(url.searchParams.get("from"));
+      const toDate = optionalDueDate(url.searchParams.get("to"));
+      const allTasks = (await getWorkspace(db, userId)).tasks;
+      if (!fromDate && !toDate) {
+        return jsonResponse(allTasks);
+      }
+      return jsonResponse(allTasks.filter((task) => {
+        if (!task.dueDate) return false;
+        if (fromDate && task.dueDate < fromDate) return false;
+        if (toDate && task.dueDate > toDate) return false;
+        return true;
+      }));
     }
     if (method === "POST") {
       const input = (await readBody(request)) || {};
       const projects = await all(db,
-        "SELECT id, name FROM projects WHERE user_id = ? ORDER BY id",
+        "SELECT id, name FROM projects WHERE user_id = ? AND deleted_at IS NULL ORDER BY id",
         userId);
       const task = validateTask(input, projects);
+      const hasReminder = input.reminderOffsetMinutes !== undefined && input.reminderOffsetMinutes !== null;
+      const reminderOffset = validateReminderOffset(input.reminderOffsetMinutes);
+      const recurrenceConfig = input.recurrence !== undefined && input.recurrence !== null
+        ? validateRecurrenceInput(input.recurrence, task.dueDate)
+        : null;
+      const effectiveDueDate = task.dueDate || recurrenceConfig?.startDate || null;
+      if (hasReminder && !effectiveDueDate) {
+        throw new HttpError(400, "A due date is required to set a task reminder.");
+      }
+
       const results = await db.batch([
         statement(db, `
-          INSERT INTO tasks (title, project_id, completed, user_id)
-          VALUES (?, ?, ?, ?)
-        `, [task.title, task.projectId, task.completed, userId]),
+          INSERT INTO tasks (title, project_id, completed, status, priority, due_date, is_skipped, user_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `, [task.title, task.projectId, task.completed, task.status, task.priority, effectiveDueDate, task.isSkipped, userId]),
         metaStatement(db, userId, "initial_import_complete"),
       ]);
-      return jsonResponse(
-        await taskById(db, Number(results[0].meta.last_row_id), userId),
-        201,
-      );
+      const createdId = Number(results[0].meta.last_row_id);
+
+      if (recurrenceConfig) {
+        await upsertTaskRecurrence(db, userId, createdId, recurrenceConfig, effectiveDueDate);
+      }
+      if (reminderOffset !== null && effectiveDueDate) {
+        const timeZone = await getUserTimeZone(db, userId);
+        await syncTaskReminder(db, userId, createdId, effectiveDueDate, reminderOffset, timeZone);
+      }
+
+      return jsonResponse(await taskById(db, createdId, userId), 201);
     }
     return methodNotAllowed(["GET", "POST"]);
   }
@@ -1431,31 +2770,63 @@ async function handleApiRequest(request, env, options = {}) {
       if (!current) throw new HttpError(404, "Task not found.");
       const input = (await readBody(request)) || {};
       const projects = await all(db,
-        "SELECT id, name FROM projects WHERE user_id = ? ORDER BY id",
+        "SELECT id, name FROM projects WHERE user_id = ? AND deleted_at IS NULL ORDER BY id",
         userId);
       const task = validateTask({
         title: input.title ?? current.title,
         projectId: input.projectId ?? current.projectId,
-        completed: input.completed ?? current.completed,
-      }, projects);
+        completed: input.completed,
+        status: input.status,
+        priority: input.priority,
+        dueDate: input.dueDate === undefined ? current.dueDate : input.dueDate,
+        isSkipped: input.isSkipped,
+      }, projects, current);
+
+      const reminderOffsetProvided = input.reminderOffsetMinutes !== undefined;
+      const reminderOffset = reminderOffsetProvided
+        ? validateReminderOffset(input.reminderOffsetMinutes)
+        : (current.reminder ? current.reminder.offsetMinutes : null);
+      if (reminderOffsetProvided && reminderOffset !== null && !task.dueDate) {
+        throw new HttpError(400, "A due date is required to set a task reminder.");
+      }
+
       const results = await db.batch([
         statement(db, `
           UPDATE tasks
-          SET title = ?, project_id = ?, completed = ?,
+          SET title = ?, project_id = ?, completed = ?, status = ?, priority = ?, due_date = ?, is_skipped = ?,
               updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
           WHERE id = ? AND user_id = ?
-        `, [task.title, task.projectId, task.completed, id, userId]),
+        `, [task.title, task.projectId, task.completed, task.status, task.priority, task.dueDate, task.isSkipped, id, userId]),
         metaStatement(db, userId, "initial_import_complete"),
       ]);
       if (Number(results[0].meta.changes) === 0) {
         throw new HttpError(404, "Task not found.");
       }
+
+      if (input.recurrence === null) {
+        await statement(db, `
+          UPDATE task_recurrences
+          SET status = 'stopped', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          WHERE template_task_id = ? AND user_id = ?
+        `, [id, userId]).run();
+      } else if (input.recurrence !== undefined) {
+        await upsertTaskRecurrence(db, userId, id, input.recurrence, task.dueDate);
+      }
+
+      if (reminderOffsetProvided || input.dueDate !== undefined) {
+        const timeZone = await getUserTimeZone(db, userId);
+        await syncTaskReminder(db, userId, id, task.dueDate, reminderOffset, timeZone);
+      }
+
       return jsonResponse(await taskById(db, id, userId));
     }
     if (method === "DELETE") {
       const id = recordId(match[1]);
+      const deletedAt = new Date().toISOString();
       const results = await db.batch([
-        statement(db, "DELETE FROM tasks WHERE id = ? AND user_id = ?", [id, userId]),
+        statement(db,
+          "UPDATE tasks SET deleted_at = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
+          [deletedAt, id, userId]),
         metaStatement(db, userId, "initial_import_complete"),
       ]);
       if (Number(results[0].meta.changes) === 0) {
@@ -1488,12 +2859,60 @@ async function handleApiRequest(request, env, options = {}) {
     return methodNotAllowed(["GET", "POST"]);
   }
 
+  match = path.match(/^\/api\/notes\/([^/]+)\/summarize$/);
+  if (match) {
+    if (method !== "POST") return methodNotAllowed(["POST"]);
+    const id = recordId(match[1]);
+    const note = await first(
+      db,
+      "SELECT id, title, category, date, content FROM notes WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
+      id, userId,
+    );
+    if (!note) throw new HttpError(404, "Note not found.");
+
+    const rawContent = String(note.content || "").trim();
+    if (!rawContent) {
+      throw new HttpError(400, "Add content to this note before generating a summary.");
+    }
+
+    const truncated = rawContent.length > MAX_SUMMARIZE_NOTE_CHARS;
+    const boundedContent = truncated
+      ? rawContent.slice(0, MAX_SUMMARIZE_NOTE_CHARS)
+      : rawContent;
+
+    const summarizeNote = options.generateNoteSummary ||
+      createGeminiNoteSummarizer(env, options.fetchImpl);
+
+    try {
+      const rawSummary = await summarizeNote({
+        title: note.title,
+        category: note.category,
+        date: note.date,
+        content: boundedContent,
+        truncated,
+      });
+      const summary = parseNoteSummaryResponse(rawSummary);
+      return jsonResponse({
+        noteId: Number(note.id),
+        noteTitle: note.title,
+        truncated,
+        ...summary,
+      });
+    } catch (error) {
+      const status = [429, 503, 504].includes(error?.status) ? error.status : 503;
+      const publicMessage = error?.isQAssistError || error?.status === 503
+        ? error.message
+        : "AI Summarizer is temporarily unavailable. Please try again shortly.";
+      return jsonResponse({ error: publicMessage }, status);
+    }
+  }
+
   match = path.match(/^\/api\/notes\/([^/]+)$/);
   if (match) {
     if (method === "PUT") {
       const id = recordId(match[1]);
       const current = await first(db,
-        "SELECT * FROM notes WHERE id = ? AND user_id = ?",
+        "SELECT * FROM notes WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
         id, userId);
       if (!current) throw new HttpError(404, "Note not found.");
       const input = (await readBody(request)) || {};
@@ -1523,8 +2942,11 @@ async function handleApiRequest(request, env, options = {}) {
     }
     if (method === "DELETE") {
       const id = recordId(match[1]);
+      const deletedAt = new Date().toISOString();
       const results = await db.batch([
-        statement(db, "DELETE FROM notes WHERE id = ? AND user_id = ?", [id, userId]),
+        statement(db,
+          "UPDATE notes SET deleted_at = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
+          [deletedAt, id, userId]),
         metaStatement(db, userId, "initial_import_complete"),
       ]);
       if (Number(results[0].meta.changes) === 0) {
@@ -1562,7 +2984,7 @@ async function handleApiRequest(request, env, options = {}) {
     if (method === "PUT") {
       const id = recordId(match[1]);
       const current = await first(db,
-        "SELECT * FROM areas WHERE id = ? AND user_id = ?",
+        "SELECT * FROM areas WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
         id, userId);
       if (!current) throw new HttpError(404, "Area not found.");
       const input = (await readBody(request)) || {};
@@ -1587,8 +3009,11 @@ async function handleApiRequest(request, env, options = {}) {
     }
     if (method === "DELETE") {
       const id = recordId(match[1]);
+      const deletedAt = new Date().toISOString();
       const results = await db.batch([
-        statement(db, "DELETE FROM areas WHERE id = ? AND user_id = ?", [id, userId]),
+        statement(db,
+          "UPDATE areas SET deleted_at = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
+          [deletedAt, id, userId]),
         metaStatement(db, userId, "initial_import_complete"),
       ]);
       if (Number(results[0].meta.changes) === 0) {
@@ -1626,7 +3051,7 @@ async function handleApiRequest(request, env, options = {}) {
     if (method === "PUT") {
       const id = recordId(match[1]);
       const current = await first(db,
-        "SELECT * FROM resources WHERE id = ? AND user_id = ?",
+        "SELECT * FROM resources WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
         id, userId);
       if (!current) throw new HttpError(404, "Resource not found.");
       const input = (await readBody(request)) || {};
@@ -1651,8 +3076,11 @@ async function handleApiRequest(request, env, options = {}) {
     }
     if (method === "DELETE") {
       const id = recordId(match[1]);
+      const deletedAt = new Date().toISOString();
       const results = await db.batch([
-        statement(db, "DELETE FROM resources WHERE id = ? AND user_id = ?", [id, userId]),
+        statement(db,
+          "UPDATE resources SET deleted_at = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
+          [deletedAt, id, userId]),
         metaStatement(db, userId, "initial_import_complete"),
       ]);
       if (Number(results[0].meta.changes) === 0) {
@@ -1663,12 +3091,155 @@ async function handleApiRequest(request, env, options = {}) {
     return methodNotAllowed(["PUT", "DELETE"]);
   }
 
+  if (path === "/api/recurrences") {
+    if (method === "GET") {
+      const rows = await all(db, `
+        SELECT r.id, r.template_task_id AS templateTaskId, r.frequency,
+               r.interval_count AS intervalCount, r.start_date AS startDate,
+               r.end_date AS endDate, r.status, t.title AS taskTitle
+        FROM task_recurrences r
+        JOIN tasks t ON t.id = r.template_task_id
+        WHERE r.user_id = ? AND t.user_id = ?
+        ORDER BY r.id DESC
+      `, userId, userId);
+      return jsonResponse(rows.map((row) => ({
+        id: Number(row.id),
+        templateTaskId: Number(row.templateTaskId),
+        taskTitle: row.taskTitle,
+        frequency: row.frequency,
+        intervalCount: Number(row.intervalCount || 1),
+        startDate: row.startDate,
+        endDate: row.endDate || null,
+        status: row.status,
+      })));
+    }
+    return methodNotAllowed(["GET"]);
+  }
+
+  match = path.match(/^\/api\/recurrences\/([^/]+)$/);
+  if (match) {
+    const id = recordId(match[1]);
+    const current = await first(
+      db,
+      "SELECT * FROM task_recurrences WHERE id = ? AND user_id = ?",
+      id, userId,
+    );
+    if (!current) throw new HttpError(404, "Recurrence not found.");
+
+    if (method === "PUT") {
+      const input = (await readBody(request)) || {};
+      const nextRec = validateRecurrenceInput({
+        frequency: input.frequency ?? current.frequency,
+        intervalCount: input.intervalCount ?? current.interval_count,
+        startDate: input.startDate ?? current.start_date,
+        endDate: input.endDate === undefined ? current.end_date : input.endDate,
+        status: input.status ?? current.status,
+      });
+
+      await statement(db, `
+        UPDATE task_recurrences
+        SET frequency = ?, interval_count = ?, start_date = ?, end_date = ?, status = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ? AND user_id = ?
+      `, [nextRec.frequency, nextRec.intervalCount, nextRec.startDate, nextRec.endDate, nextRec.status, id, userId]).run();
+
+      if (nextRec.status === "active") {
+        await materializeUserRecurrences(db, userId);
+      }
+
+      return jsonResponse({ id, templateTaskId: Number(current.template_task_id), ...nextRec });
+    }
+    if (method === "DELETE") {
+      await statement(db, "DELETE FROM task_recurrences WHERE id = ? AND user_id = ?", [id, userId]).run();
+      return noContent();
+    }
+    return methodNotAllowed(["PUT", "DELETE"]);
+  }
+
+  if (path === "/api/reminders") {
+    if (method === "GET") {
+      return jsonResponse(await listUserReminders(db, userId));
+    }
+    return methodNotAllowed(["GET"]);
+  }
+
+  match = path.match(/^\/api\/reminders\/([^/]+)$/);
+  if (match) {
+    const id = recordId(match[1]);
+    if (method === "PUT") {
+      const input = (await readBody(request)) || {};
+      const status = typeof input.status === "string" ? input.status.trim().toLowerCase() : "";
+      if (!REMINDER_STATUSES.has(status)) {
+        throw new HttpError(400, "Reminder status must be pending, dismissed, or handled.");
+      }
+      const handledAt = status === "pending" ? null : new Date().toISOString();
+      const result = await statement(db, `
+        UPDATE task_reminders
+        SET status = ?, handled_at = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ? AND user_id = ?
+      `, [status, handledAt, id, userId]).run();
+      if (Number(result.meta.changes) === 0) {
+        throw new HttpError(404, "Reminder not found.");
+      }
+      const updated = (await listUserReminders(db, userId)).find((item) => item.id === id);
+      return jsonResponse(updated || { id, status, handledAt });
+    }
+    return methodNotAllowed(["PUT"]);
+  }
+
+  if (path === "/api/recycle-bin") {
+    if (method === "GET") {
+      return jsonResponse(await listRecycleBin(db, userId));
+    }
+    if (method === "DELETE") {
+      await emptyRecycleBin(db, userId);
+      return noContent();
+    }
+    return methodNotAllowed(["GET", "DELETE"]);
+  }
+
+  if (path === "/api/recycle-bin/restore") {
+    if (method !== "POST") return methodNotAllowed(["POST"]);
+    const body = (await readBody(request)) || {};
+    return jsonResponse(await restoreRecycleBinItem(db, userId, body.type, body.id));
+  }
+
+  match = path.match(/^\/api\/recycle-bin\/([^/]+)\/([^/]+)$/);
+  if (match) {
+    if (method !== "DELETE") return methodNotAllowed(["DELETE"]);
+    await permanentlyDeleteRecycleBinItem(db, userId, match[1], match[2]);
+    return noContent();
+  }
+
+  if (path === "/api/attachments") {
+    if (method === "GET") {
+      return jsonResponse(await listAttachments(db, userId, url.searchParams));
+    }
+    if (method === "POST") {
+      return jsonResponse(await uploadAttachment(request, db, env, userId), 201);
+    }
+    return methodNotAllowed(["GET", "POST"]);
+  }
+
+  match = path.match(/^\/api\/attachments\/([^/]+)\/content$/);
+  if (match) {
+    if (method !== "GET") return methodNotAllowed(["GET"]);
+    return serveAttachmentContent(request, db, env, userId, match[1]);
+  }
+
+  match = path.match(/^\/api\/attachments\/([^/]+)$/);
+  if (match) {
+    if (method !== "DELETE") return methodNotAllowed(["DELETE"]);
+    await deleteAttachment(db, env, userId, match[1]);
+    return noContent();
+  }
+
   if (path === "/api/settings") {
     if (method === "GET") {
       return jsonResponse(
         await first(db,
-          "SELECT profile, theme FROM user_settings WHERE user_id = ?",
-          userId) || { profile: "User", theme: "dark" },
+          "SELECT profile, theme, timezone FROM user_settings WHERE user_id = ?",
+          userId) || { profile: "User", theme: "dark", timezone: "UTC" },
       );
     }
     if (method === "PUT") {
@@ -1776,7 +3347,8 @@ async function handleApiRequest(request, env, options = {}) {
     const history = conversation
       ? await getConversationMessages(db, conversation.id, userId)
       : [];
-    const workspaceContext = await selectWorkspaceContext(db, userId, message);
+    const workspaceContext = await selectWorkspaceContext(db, userId, message, { history });
+    const references = buildWorkspaceReferences(workspaceContext);
 
     const generateAIResponse = options.generateAIResponse ||
       createGeminiResponder(env, options.fetchImpl);
@@ -1804,6 +3376,7 @@ async function handleApiRequest(request, env, options = {}) {
         return jsonResponse(
           {
             reply: trimmedReply,
+            references,
             conversationId: updatedConversation.id,
             conversation: updatedConversation,
           },
@@ -1812,7 +3385,9 @@ async function handleApiRequest(request, env, options = {}) {
         );
       }
       return jsonResponse(
-        { reply: trimmedReply },
+        body.includeReferences === true
+          ? { reply: trimmedReply, references }
+          : { reply: trimmedReply },
         200,
         { "X-Conversation-Id": String(updatedConversation.id) },
       );
